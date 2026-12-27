@@ -1,50 +1,37 @@
-// For format details, see https://aka.ms/devcontainer.json. For config options, see the
-// README at: https://github.com/devcontainers/templates/tree/main/src/javascript-node
 {
-	"name": "Local Dev",
-	"dockerFile": "Dockerfile",
-	"workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=delegated",
-	"workspaceFolder": "/workspace",
-	"remoteUser": "vscode",
-	"mounts": [
-		"source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind",
-		"source=${localEnv:USERPROFILE}/.aws,target=/home/vscode/.aws,type=bind,consistency=cached",
-		"source=${localEnv:HOME}${localEnv:USERPROFILE}/.gemini,target=/home/vscode/.gemini,type=bind,consistency=cached",
-		"source=${localEnv:HOME}${localEnv:USERPROFILE}/.ssh,target=/home/vscode/.ssh,type=bind,consistency=cached"
-	],
-
-	
-	"customizations": {
-		"vscode": {
-			"extensions": [
-				
-			],
-			"settings": {
-				"terminal.integrated.shell.linux": "/bin/bash"
-			}
-		}
-	},
-	
-
-	
-	"containerEnv": {"HOST_USERNAME": "${localEnv:USERNAME}", "HOST_USERPROFILE": "${localEnv:USERPROFILE" },
-	"postCreateCommand": ".devcontainer/scripts/run-scripts.sh .devcontainer/scripts/post-create",
-	"postStartCommand": ".devcontainer/scripts/run-scripts.sh .devcontainer/scripts/post-start"
-	// Or use a Dockerfile or Docker Compose file. More info: https://containers.dev/guide/dockerfile
-	//"image": "mcr.microsoft.com/devcontainers/javascript-node:0-16"
-
-	// Features to add to the dev container. More info: https://containers.dev/features.
-	// "features": {},
-
-	// Use 'forwardPorts' to make a list of ports inside the container available locally.
-	// "forwardPorts": [],
-
-	// Use 'postCreateCommand' to run commands after the container is created.
-	// "postCreateCommand": "yarn install",
-
-	// Configure tool-specific properties.
-	// "customizations": {},
-
-	// Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
-	// "remoteUser": "root"
+  "name": "AI Software Factory (${localWorkspaceFolderBasename})",
+  "build": {
+    "dockerfile": "../../factory-engine/.devcontainer/Dockerfile",
+    "context": "../../factory-engine/.devcontainer",
+    "target": "runtime",
+    "args": {
+      "INSTALL_JAVA": "true",
+      "INSTALL_PYTHON": "true",
+      "INSTALL_GO": "false",
+      "INSTALL_RUST": "false"
+    }
+  },
+  "workspaceMount": "source=${localWorkspaceFolderBasename}-workspace,target=/workspace,type=volume",
+  "workspaceFolder": "/workspace",
+  "mounts": [
+    "source=${localWorkspaceFolder},target=/repo,type=bind,readonly",
+    "source=${localWorkspaceFolder}/../factory-engine,target=/opt/factory,type=bind,readonly",
+    "source=${localWorkspaceFolderBasename}-outbox,target=/outbox,type=volume",
+    "source=factory-agy-cli,target=/home/vscode/.gemini/antigravity-cli,type=volume",
+    "source=factory-agy-config,target=/home/vscode/.config/antigravity,type=volume"
+  ],
+  "remoteUser": "vscode",
+  "runArgs": [
+    "--cap-drop=ALL",
+    "--cap-add=CHOWN",
+    "--cap-add=SETUID",
+    "--cap-add=SETGID",
+    "--cap-add=AUDIT_WRITE",
+    "--pids-limit=512"
+  ],
+  "postStartCommand": "/opt/factory/bin/setup-workspace.sh /repo /workspace",
+  "containerEnv": {
+    "FACTORY_HOME": "/opt/factory",
+    "FACTORY_OUTBOX_DIR": "/outbox"
+  }
 }
