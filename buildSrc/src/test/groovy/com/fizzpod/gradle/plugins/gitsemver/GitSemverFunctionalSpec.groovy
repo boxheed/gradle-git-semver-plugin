@@ -48,7 +48,7 @@ tasks.register('printVersion') {
 
   private void commitProjectFiles(String message = 'chore: add gradle build files') {
     assert OfflineTestSupport.runProcess(projectDir, ['git', 'add', '-A']).exit == 0
-    assert OfflineTestSupport.runProcess(projectDir, ['git', 'commit', '-m', message]).exit == 0
+    assert OfflineTestSupport.runProcess(projectDir, ['git', 'commit', '--no-verify', '-m', message]).exit == 0
   }
 
   private GradleRunner runner(String... args) {

@@ -64,13 +64,18 @@ class OfflineTestSupport {
     assert runProcess(dir, ['git', 'init']).exit == 0
     assert runProcess(dir, ['git', 'config', 'user.email', 'test@example.com']).exit == 0
     assert runProcess(dir, ['git', 'config', 'user.name', 'TestUser']).exit == 0
+    File noHooksDir = new File(dir, '.git/no-hooks')
+    noHooksDir.mkdirs()
+    assert runProcess(dir, ['git', 'config', 'core.hooksPath', noHooksDir.absolutePath]).exit == 0
+    assert runProcess(dir, ['git', 'config', 'commit.gpgsign', 'false']).exit == 0
+    assert runProcess(dir, ['git', 'config', 'tag.gpgSign', 'false']).exit == 0
     if (withCommit) {
       if (ignoreSemverDir) {
         new File(dir, '.gitignore').text = '.git-semver/\n.gradle/\nbuild/\nstub-args.log\nuserHome/\n'
         assert runProcess(dir, ['git', 'add', '.gitignore']).exit == 0
-        assert runProcess(dir, ['git', 'commit', '-m', 'chore: initial commit']).exit == 0
+        assert runProcess(dir, ['git', 'commit', '--no-verify', '-m', 'chore: initial commit']).exit == 0
       } else {
-        assert runProcess(dir, ['git', 'commit', '--allow-empty', '-m', 'chore: initial commit']).exit == 0
+        assert runProcess(dir, ['git', 'commit', '--no-verify', '--allow-empty', '-m', 'chore: initial commit']).exit == 0
       }
     }
   }

@@ -47,6 +47,10 @@ dependencies {
   
 }
 
+tasks.withType(org.gradle.api.tasks.compile.GroovyCompile).configureEach {
+    groovyOptions.forkOptions.jvmArgs = ((groovyOptions.forkOptions.jvmArgs ?: []) + ['-XX:ActiveProcessorCount=2']).unique()
+}
+
 tasks.withType(Test) {
     useJUnitPlatform()
     ['GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX'].each {
@@ -56,5 +60,5 @@ tasks.withType(Test) {
       events "passed", "skipped", "failed"
       showStandardStreams = true
     }
-    jvmArgs '--add-opens=java.base/java.lang=ALL-UNNAMED'
+    jvmArgs '--add-opens=java.base/java.lang=ALL-UNNAMED', '-XX:ActiveProcessorCount=2'
 }
