@@ -8,7 +8,10 @@ import org.apache.commons.io.FileUtils
 
 public class GitHubClient {
 
-    static def resolve = { String repo, OS.Arch arch, OS.Family os, String version ->
+    public static final String DEFAULT_API_BASE_URL = "https://api.github.com"
+    static volatile String apiBaseUrl = DEFAULT_API_BASE_URL
+
+    private static final Closure RESOLVE_IMPL = { String repo, OS.Arch arch, OS.Family os, String version ->
         def params = [
             arch: arch,
             os: os,
@@ -22,20 +25,23 @@ public class GitHubClient {
             .map(x -> GitHubClient.url(x))
             .orElseThrow(() -> new RuntimeException("Unable to download git-semver"))
         return result
+    }
 
-    }.memoize()
+    static def resolve = RESOLVE_IMPL.memoize()
 
     static def url = { x ->
         x.url = GitHubClient.getUrl(x.release, x.params.os, x.params.arch)
         x.url? x: null
     }
 
-    static def getUrl = { release, os, arch ->
+    private static final Closure GET_URL_IMPL = { release, os, arch ->
         def asset = release.assets.find {
             it.name.contains(os.id) && it.name.contains(arch.id)
         }
         return asset?.browser_download_url
-    }.memoize()
+    }
+
+    static def getUrl = GET_URL_IMPL.memoize()
 
     static def version = { x ->
         x.version = x.release.tag_name
@@ -55,7 +61,7 @@ public class GitHubClient {
     private static final java.util.regex.Pattern REPO_PATTERN = java.util.regex.Pattern.compile("https?://[^/]+/([^/]+/[^/]+?)(?:\\.git)?\$")
     private static final ThreadLocal<JsonSlurper> JSON_SLURPER = ThreadLocal.withInitial { new JsonSlurper() }
 
-    static def getRelease = { repo, version ->
+    private static final Closure GET_RELEASE_IMPL = { repo, version ->
 
         //TODO allow full URL
         if (repo.startsWith("http")) {
@@ -65,9 +71,10 @@ public class GitHubClient {
             }
         }
 
-        def url = "https://api.github.com/repos/${repo}/releases/latest"
+        def baseUrl = apiBaseUrl?.endsWith("/") ? apiBaseUrl[0..-2] : apiBaseUrl
+        def url = "${baseUrl}/repos/${repo}/releases/latest"
         if(version != "latest") {
-            url = "https://api.github.com/repos/${repo}/releases/tags/${version}"
+            url = "${baseUrl}/repos/${repo}/releases/tags/${version}"
         }
         Request request = new Request.Builder()
             .url(url)
@@ -83,7 +90,19 @@ public class GitHubClient {
             }
         }
         return result
-  
-    }.memoize()
+    }
+
+    static def getRelease = GET_RELEASE_IMPL.memoize()
+
+    static void resetCaches() {
+        resolve = RESOLVE_IMPL.memoize()
+        getUrl = GET_URL_IMPL.memoize()
+        getRelease = GET_RELEASE_IMPL.memoize()
+    }
+
+    static void reset() {
+        apiBaseUrl = DEFAULT_API_BASE_URL
+        resetCaches()
+    }
 
 }
