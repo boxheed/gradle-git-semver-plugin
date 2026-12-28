@@ -294,4 +294,25 @@ public class GitSemverInstallationSpec extends ProjectSpec {
     installed.text.contains('echo safe')
     !workDir.resolve('evil').toFile().exists()
   }
+
+  def "resolveLocation resolves relative paths under projectDir and preserves absolute paths"() {
+    given:
+    File projectDir = workDir.resolve('proj').toFile()
+    File absCacheDir = workDir.resolve('abs-cache').toFile()
+
+    expect:
+    GitSemverCache.resolveLocation(projectDir, '.git-semver') == new File(projectDir, '.git-semver')
+    GitSemverCache.resolveLocation(projectDir, 'custom-cache') == new File(projectDir, 'custom-cache')
+    GitSemverCache.resolveLocation(projectDir, absCacheDir.absolutePath) == absCacheDir
+    GitSemverCache.resolveLocation(null, 'custom-cache') == new File('custom-cache')
+
+    when:
+    GitSemverCache.resolveLocation(projectDir, blankValue)
+
+    then:
+    thrown(IllegalArgumentException)
+
+    where:
+    blankValue << [null, '', '   ']
+  }
 }

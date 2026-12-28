@@ -136,7 +136,7 @@ public abstract class GitSemverInstallTask extends DefaultTask {
     }
     def projectDir = x.projectDir as File
     def semverDir = x.semverDir as String
-    x.location = new File(projectDir, semverDir)
+    x.location = GitSemverCache.resolveLocation(projectDir, semverDir)
     return x.location ? x : null
   })
 }

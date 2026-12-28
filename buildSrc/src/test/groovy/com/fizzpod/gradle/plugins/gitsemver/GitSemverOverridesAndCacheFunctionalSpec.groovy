@@ -184,6 +184,77 @@ tasks.register('printConfig') {
 
     then:
     missingRes.output.contains('does not exist')
+
+    when: 'directory instead of regular file'
+    BuildResult dirRes = runner([:], 'printConfig', '-PgitSemver.binary=tools', '--console=plain').buildAndFail()
+
+    then:
+    dirRes.output.contains('not a regular file')
+
+    when: 'non-executable file'
+    File nonExec = new File(projectDir, 'tools/non-exec')
+    nonExec.text = '#!/bin/sh\necho hi\n'
+    nonExec.setExecutable(false)
+    BuildResult nonExecRes = runner([:], 'printConfig', '-PgitSemver.binary=tools/non-exec', '--console=plain').buildAndFail()
+
+    then:
+    nonExecRes.output.contains('not executable')
+  }
+
+  def "absolute location override installs and reads directly from the absolute directory"() {
+    given:
+    File absCacheProp = projectPath.resolveSibling("${projectPath.fileName}-abs-prop-cache").toFile()
+    File absCacheEnv = projectPath.resolveSibling("${projectPath.fileName}-abs-env-cache").toFile()
+    OS.Family os = OS.getOs('current')
+    OS.Arch arch = OS.getArch('current')
+    String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
+    String assetName = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
+    byte[] tgz = OfflineTestSupport.createTgzBytes(projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "6.10.0"; else printf "6.10.0"; fi\n')
+    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(assetName): tgz])
+    writeBuildFile()
+
+    when: 'configured via Gradle property'
+    BuildResult propRes = runner(
+      [:],
+      'installSemver',
+      'semver',
+      'printConfig',
+      "-PgitSemver.apiBaseUrl=${server.baseUrl}",
+      '-PgitSemver.version=v6.10.0',
+      "-PgitSemver.location=${absCacheProp.absolutePath}",
+      '--console=plain'
+    ).build()
+
+    then:
+    propRes.task(':installSemver').outcome == TaskOutcome.SUCCESS
+    propRes.task(':semver').outcome == TaskOutcome.SUCCESS
+    propRes.output.contains('PROJECT_VERSION=6.10.0')
+    GitSemverCache.binaryFile(absCacheProp, 'PSanetra/git-semver', 'v6.10.0', os, arch).exists()
+    !new File(projectDir, absCacheProp.path.replaceFirst('^/', '')).exists()
+
+    when: 'configured via environment variable'
+    BuildResult envRes = runner(
+      [
+        GIT_SEMVER_API_BASE_URL: server.baseUrl,
+        GIT_SEMVER_VERSION: 'v6.10.0',
+        GIT_SEMVER_LOCATION: absCacheEnv.absolutePath
+      ],
+      'installSemver',
+      'semver',
+      'printConfig',
+      '--console=plain'
+    ).build()
+
+    then:
+    envRes.task(':installSemver').outcome == TaskOutcome.SUCCESS
+    envRes.task(':semver').outcome == TaskOutcome.SUCCESS
+    envRes.output.contains('PROJECT_VERSION=6.10.0')
+    GitSemverCache.binaryFile(absCacheEnv, 'PSanetra/git-semver', 'v6.10.0', os, arch).exists()
+    !new File(projectDir, absCacheEnv.path.replaceFirst('^/', '')).exists()
+
+    cleanup:
+    GitSemverCache.deleteRecursively(absCacheProp?.toPath())
+    GitSemverCache.deleteRecursively(absCacheEnv?.toPath())
   }
 
   def "multi-repo cache isolation and legacy flat cache migration work end-to-end via apiBaseUrl"() {
@@ -272,6 +343,61 @@ tasks.register('printConfig') {
 
     then:
     run6.output.contains('CFG_API=http://127.0.0.1:22222')
+    !run6.output.contains('Reusing configuration cache')
+  }
+
+  def "configuration cache reuses unchanged env var builds and invalidates when env vars change"() {
+    given:
+    OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/env-a'), [latestOutput: '1.1.1', nextStableOutput: '1.1.1'])
+    OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/env-b'), [latestOutput: '2.2.2', nextStableOutput: '2.2.2'])
+    writeBuildFile()
+    Map<String, String> baseEnv = [
+      GIT_SEMVER_BINARY: 'tools/env-a',
+      GIT_SEMVER_REPOSITORY: 'env-a/repo',
+      GIT_SEMVER_VERSION: 'v1.1.1',
+      GIT_SEMVER_API_BASE_URL: 'http://127.0.0.1:31111'
+    ]
+
+    when: 'first run stores configuration cache'
+    BuildResult run1 = runner(baseEnv, 'printConfig', 'semver', '--configuration-cache', '--console=plain').build()
+
+    then:
+    run1.output.contains('PROJECT_VERSION=1.1.1')
+    run1.output.contains('Configuration cache entry stored')
+
+    when: 'second run with identical env vars reuses configuration cache'
+    BuildResult run2 = runner(baseEnv, 'printConfig', 'semver', '--configuration-cache', '--console=plain').build()
+
+    then:
+    run2.output.contains('PROJECT_VERSION=1.1.1')
+    run2.output.contains('Reusing configuration cache')
+
+    when: 'changing GIT_SEMVER_BINARY invalidates configuration cache'
+    BuildResult run3 = runner(baseEnv + [GIT_SEMVER_BINARY: 'tools/env-b'], 'printConfig', 'semver', '--configuration-cache', '--console=plain').build()
+
+    then:
+    run3.output.contains('PROJECT_VERSION=2.2.2')
+    !run3.output.contains('Reusing configuration cache')
+
+    when: 'changing GIT_SEMVER_REPOSITORY invalidates configuration cache'
+    BuildResult run4 = runner(baseEnv + [GIT_SEMVER_BINARY: 'tools/env-b', GIT_SEMVER_REPOSITORY: 'env-b/repo'], 'printConfig', 'semver', '--configuration-cache', '--console=plain').build()
+
+    then:
+    run4.output.contains('CFG_REPO=env-b/repo')
+    !run4.output.contains('Reusing configuration cache')
+
+    when: 'changing GIT_SEMVER_VERSION invalidates configuration cache'
+    BuildResult run5 = runner(baseEnv + [GIT_SEMVER_BINARY: 'tools/env-b', GIT_SEMVER_REPOSITORY: 'env-b/repo', GIT_SEMVER_VERSION: 'v2.2.2'], 'printConfig', 'semver', '--configuration-cache', '--console=plain').build()
+
+    then:
+    run5.output.contains('CFG_VERSION=v2.2.2')
+    !run5.output.contains('Reusing configuration cache')
+
+    when: 'changing GIT_SEMVER_API_BASE_URL invalidates configuration cache'
+    BuildResult run6 = runner(baseEnv + [GIT_SEMVER_BINARY: 'tools/env-b', GIT_SEMVER_REPOSITORY: 'env-b/repo', GIT_SEMVER_VERSION: 'v2.2.2', GIT_SEMVER_API_BASE_URL: 'http://127.0.0.1:32222'], 'printConfig', 'semver', '--configuration-cache', '--console=plain').build()
+
+    then:
+    run6.output.contains('CFG_API=http://127.0.0.1:32222')
     !run6.output.contains('Reusing configuration cache')
   }
 }

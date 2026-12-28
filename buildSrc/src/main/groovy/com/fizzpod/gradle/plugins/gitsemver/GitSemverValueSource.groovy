@@ -50,7 +50,7 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
     if (params.getBinary().isPresent()) {
       binary = GitSemverCache.validateOverrideBinary(projectDir, params.getBinary().get())
     } else {
-      def location = new File(projectDir, semverDirName)
+      def location = GitSemverCache.resolveLocation(projectDir, semverDirName)
       def repo = params.getRepository().getOrNull()
       def toolVersion = params.getToolVersion().getOrNull()
       def arch = OS.getArch(params.getArch().getOrNull())

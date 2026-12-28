@@ -36,6 +36,16 @@ public class GitSemverCache {
     return sanitized
   }
 
+  static File resolveLocation(File projectDir, String semverDir) {
+    if (semverDir == null || semverDir.trim().isEmpty()) {
+      throw new IllegalArgumentException('Cache location must not be blank')
+    }
+    File candidate = new File(semverDir.trim())
+    return (candidate.isAbsolute() || projectDir == null)
+      ? candidate
+      : new File(projectDir, candidate.path)
+  }
+
   static File targetDir(File location, String repository, OS.Family os, OS.Arch arch) {
     if (location == null) {
       throw new IllegalArgumentException('Cache location must not be null')
