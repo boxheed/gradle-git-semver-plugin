@@ -1,0 +1,277 @@
+/* (C) 2026 */
+/* SPDX-License-Identifier: Apache-2.0 */
+package com.fizzpod.gradle.plugins.gitsemver
+
+import java.nio.file.Path
+import org.gradle.testkit.runner.BuildResult
+import org.gradle.testkit.runner.GradleRunner
+import org.gradle.testkit.runner.TaskOutcome
+import spock.lang.Specification
+import spock.lang.TempDir
+
+class GitSemverOverridesAndCacheFunctionalSpec extends Specification {
+
+  @TempDir
+  Path projectPath
+
+  File projectDir
+  OfflineTestSupport.OfflineGitHubServer server
+
+  def setup() {
+    OfflineTestSupport.resetAllCaches()
+    projectDir = projectPath.toFile()
+    OfflineTestSupport.initGitRepo(projectDir)
+    new File(projectDir, 'settings.gradle').text = "rootProject.name = 'override-project'\n"
+    new File(projectDir, 'gradle.properties').text = '''org.gradle.jvmargs=-Xmx384m -XX:ActiveProcessorCount=2
+org.gradle.parallel=false
+org.gradle.workers.max=1
+'''
+    server = new OfflineTestSupport.OfflineGitHubServer()
+  }
+
+  def cleanup() {
+    server?.close()
+    OfflineTestSupport.resetAllCaches()
+  }
+
+  private void writeBuildFile(String extraConfig = '') {
+    new File(projectDir, 'build.gradle').text = """plugins {
+  id 'com.fizzpod.git-semver'
+}
+${extraConfig}
+version = gitSemver.computedVersion.get()
+
+tasks.register('printConfig') {
+  def repo = gitSemver.repository
+  def ver = gitSemver.version
+  def loc = gitSemver.location
+  def bin = gitSemver.binary
+  def api = gitSemver.apiBaseUrl
+  def projVer = project.version.toString()
+  doLast {
+    println "CFG_REPO=\${repo.getOrNull()}"
+    println "CFG_VERSION=\${ver.getOrNull()}"
+    println "CFG_LOCATION=\${loc.getOrNull()}"
+    println "CFG_BINARY=\${bin.getOrNull()?.absolutePath}"
+    println "CFG_API=\${api.getOrNull()}"
+    println "PROJECT_VERSION=\${projVer}"
+  }
+}
+"""
+  }
+
+  private void commitProjectFiles() {
+    assert OfflineTestSupport.runProcess(projectDir, ['git', 'add', '-A']).exit == 0
+    assert OfflineTestSupport.runProcess(projectDir, ['git', 'commit', '--no-verify', '-m', 'chore: add build files']).exit == 0
+  }
+
+  private GradleRunner runner(Map<String, String> extraEnv = [:], String... args) {
+    Map<String, String> cleanEnv = new LinkedHashMap<>(System.getenv())
+    ['GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX',
+     'GIT_SEMVER_REPOSITORY', 'GIT_SEMVER_VERSION', 'GIT_SEMVER_LOCATION',
+     'GIT_SEMVER_BINARY', 'GIT_SEMVER_API_BASE_URL'].each {
+      cleanEnv.remove(it)
+    }
+    cleanEnv.putAll(extraEnv)
+    return GradleRunner.create()
+      .withProjectDir(projectDir)
+      .withPluginClasspath()
+      .withTestKitDir(OfflineTestSupport.sharedTestKitDir())
+      .withEnvironment(cleanEnv)
+      .withArguments(args as List<String>)
+  }
+
+  def "override precedence enforces DSL > Gradle property > env var > default"() {
+    given:
+    File envBin = OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/env-bin'), [latestOutput: '1.0.0', nextStableOutput: '1.0.0'])
+    File propBin = OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/prop-bin'), [latestOutput: '2.0.0', nextStableOutput: '2.0.0'])
+    File dslBin = OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/dsl-bin'), [latestOutput: '3.0.0', nextStableOutput: '3.0.0'])
+    writeBuildFile()
+
+    when: 'env vars only'
+    BuildResult envRes = runner([
+      GIT_SEMVER_REPOSITORY: 'env-org/repo',
+      GIT_SEMVER_VERSION: 'v1.0.0',
+      GIT_SEMVER_LOCATION: 'env-cache',
+      GIT_SEMVER_BINARY: 'tools/env-bin',
+      GIT_SEMVER_API_BASE_URL: 'http://127.0.0.1:10001'
+    ], 'printConfig', '--console=plain').build()
+
+    then:
+    envRes.output.contains('CFG_REPO=env-org/repo')
+    envRes.output.contains('CFG_VERSION=v1.0.0')
+    envRes.output.contains('CFG_LOCATION=env-cache')
+    envRes.output.contains("CFG_BINARY=${envBin.absolutePath}")
+    envRes.output.contains('CFG_API=http://127.0.0.1:10001')
+    envRes.output.contains('PROJECT_VERSION=1.0.0')
+
+    when: 'Gradle properties override env vars'
+    BuildResult propRes = runner([
+      GIT_SEMVER_REPOSITORY: 'env-org/repo',
+      GIT_SEMVER_VERSION: 'v1.0.0',
+      GIT_SEMVER_LOCATION: 'env-cache',
+      GIT_SEMVER_BINARY: 'tools/env-bin',
+      GIT_SEMVER_API_BASE_URL: 'http://127.0.0.1:10001'
+    ], 'printConfig', '--console=plain',
+      '-PgitSemver.repository=prop-org/repo',
+      '-PgitSemver.version=v2.0.0',
+      '-PgitSemver.location=prop-cache',
+      '-PgitSemver.binary=tools/prop-bin',
+      '-PgitSemver.apiBaseUrl=http://127.0.0.1:10002'
+    ).build()
+
+    then:
+    propRes.output.contains('CFG_REPO=prop-org/repo')
+    propRes.output.contains('CFG_VERSION=v2.0.0')
+    propRes.output.contains('CFG_LOCATION=prop-cache')
+    propRes.output.contains("CFG_BINARY=${propBin.absolutePath}")
+    propRes.output.contains('CFG_API=http://127.0.0.1:10002')
+    propRes.output.contains('PROJECT_VERSION=2.0.0')
+
+    when: 'DSL overrides Gradle properties and env vars'
+    writeBuildFile("""gitSemver {
+  repository = 'dsl-org/repo'
+  version = 'v3.0.0'
+  location = 'dsl-cache'
+  binary = file('tools/dsl-bin')
+  apiBaseUrl = 'http://127.0.0.1:10003'
+}""")
+    BuildResult dslRes = runner([
+      GIT_SEMVER_REPOSITORY: 'env-org/repo',
+      GIT_SEMVER_VERSION: 'v1.0.0',
+      GIT_SEMVER_LOCATION: 'env-cache',
+      GIT_SEMVER_BINARY: 'tools/env-bin',
+      GIT_SEMVER_API_BASE_URL: 'http://127.0.0.1:10001'
+    ], 'printConfig', '--console=plain',
+      '-PgitSemver.repository=prop-org/repo',
+      '-PgitSemver.version=v2.0.0',
+      '-PgitSemver.location=prop-cache',
+      '-PgitSemver.binary=tools/prop-bin',
+      '-PgitSemver.apiBaseUrl=http://127.0.0.1:10002'
+    ).build()
+
+    then:
+    dslRes.output.contains('CFG_REPO=dsl-org/repo')
+    dslRes.output.contains('CFG_VERSION=v3.0.0')
+    dslRes.output.contains('CFG_LOCATION=dsl-cache')
+    dslRes.output.contains("CFG_BINARY=${dslBin.absolutePath}")
+    dslRes.output.contains('CFG_API=http://127.0.0.1:10003')
+    dslRes.output.contains('PROJECT_VERSION=3.0.0')
+  }
+
+  def "local binary override runs tasks completely offline and fails cleanly when invalid"() {
+    given:
+    OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/local-bin'), [
+      latestOutput: '4.5.6',
+      nextStableOutput: '4.5.6'
+    ])
+    writeBuildFile()
+    commitProjectFiles()
+
+    when:
+    BuildResult res = runner([:], 'printConfig', 'semver', 'nextSemver', 'tagSemver', '-PgitSemver.binary=tools/local-bin', '--console=plain').build()
+
+    then:
+    res.task(':semver').outcome == TaskOutcome.SUCCESS
+    res.task(':nextSemver').outcome == TaskOutcome.SUCCESS
+    res.task(':tagSemver').outcome == TaskOutcome.SUCCESS
+    res.output.contains('PROJECT_VERSION=4.5.6')
+    !new File(projectDir, '.git-semver').exists()
+    OfflineTestSupport.runProcess(projectDir, ['git', 'tag', '--list']).sout.readLines() == ['v4.5.6']
+
+    when: 'invalid missing path'
+    BuildResult missingRes = runner([:], 'printConfig', '-PgitSemver.binary=tools/does-not-exist', '--console=plain').buildAndFail()
+
+    then:
+    missingRes.output.contains('does not exist')
+  }
+
+  def "multi-repo cache isolation and legacy flat cache migration work end-to-end via apiBaseUrl"() {
+    given:
+    OS.Family os = OS.getOs('current')
+    OS.Arch arch = OS.getArch('current')
+    String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
+    String assetA = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
+    String assetB = "git-semver_v2.0.0_${os.id}_${arch.id}.tgz"
+    byte[] tgzA = OfflineTestSupport.createTgzBytes(projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "6.10.0"; else printf "6.10.0"; fi\n')
+    byte[] tgzB = OfflineTestSupport.createTgzBytes(projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "2.0.0"; else printf "2.0.0"; fi\n')
+
+    File legacyBin = OfflineTestSupport.installLegacyFlatStubBinary(projectDir, [latestOutput: '9.9.9', nextStableOutput: '9.9.9'])
+    File userNote = new File(projectDir, '.git-semver/README.md')
+    userNote.text = 'preserve me'
+    writeBuildFile()
+
+    when: 'offline legacy flat cache fails with INSTALL-FAILED and preserves files'
+    BuildResult offlineRes = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '--console=plain').build()
+
+    then:
+    offlineRes.output.contains('PROJECT_VERSION=0.0.0-INSTALL-FAILED')
+    legacyBin.exists()
+    userNote.exists()
+    userNote.text == 'preserve me'
+
+    when: 'server provides PSanetra/git-semver and other-org/git-semver'
+    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(assetA): tgzA])
+    server.stubReleaseForAssets('other-org/git-semver', 'v2.0.0', 'v2.0.0', [(assetB): tgzB])
+    BuildResult resA = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.version=v6.10.0', '--console=plain').build()
+    BuildResult resB = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.repository=other-org/git-semver', '-PgitSemver.version=v2.0.0', '--console=plain').build()
+
+    then:
+    resA.output.contains('PROJECT_VERSION=6.10.0')
+    resA.output.contains('Ignoring legacy flat git-semver cache file(s)')
+    resB.output.contains('PROJECT_VERSION=2.0.0')
+    legacyBin.exists()
+    userNote.exists()
+    GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'PSanetra/git-semver', 'v6.10.0', os, arch).exists()
+    GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'other-org/git-semver', 'v2.0.0', os, arch).exists()
+  }
+
+  def "configuration cache reuses unchanged builds and invalidates when overrides change"() {
+    given:
+    OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/bin-a'), [latestOutput: '1.1.1', nextStableOutput: '1.1.1'])
+    OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/bin-b'), [latestOutput: '2.2.2', nextStableOutput: '2.2.2'])
+    writeBuildFile()
+
+    when: 'first run stores configuration cache'
+    BuildResult run1 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-a', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+
+    then:
+    run1.output.contains('PROJECT_VERSION=1.1.1')
+    run1.output.contains('Configuration cache entry stored')
+
+    when: 'second run with identical inputs reuses configuration cache'
+    BuildResult run2 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-a', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+
+    then:
+    run2.output.contains('PROJECT_VERSION=1.1.1')
+    run2.output.contains('Reusing configuration cache')
+
+    when: 'changing binary invalidates configuration cache'
+    BuildResult run3 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+
+    then:
+    run3.output.contains('PROJECT_VERSION=2.2.2')
+    !run3.output.contains('Reusing configuration cache')
+
+    when: 'changing repository invalidates configuration cache'
+    BuildResult run4 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+
+    then:
+    run4.output.contains('CFG_REPO=org-b/repo')
+    !run4.output.contains('Reusing configuration cache')
+
+    when: 'changing version invalidates configuration cache'
+    BuildResult run5 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v2.2.2', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+
+    then:
+    run5.output.contains('CFG_VERSION=v2.2.2')
+    !run5.output.contains('Reusing configuration cache')
+
+    when: 'changing apiBaseUrl invalidates configuration cache'
+    BuildResult run6 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v2.2.2', '-PgitSemver.apiBaseUrl=http://127.0.0.1:22222').build()
+
+    then:
+    run6.output.contains('CFG_API=http://127.0.0.1:22222')
+    !run6.output.contains('Reusing configuration cache')
+  }
+}

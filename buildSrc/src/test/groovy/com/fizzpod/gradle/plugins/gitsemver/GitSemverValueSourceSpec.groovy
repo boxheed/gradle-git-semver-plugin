@@ -191,6 +191,69 @@ class GitSemverValueSourceSpec extends Specification {
     extension.computedVersion.get() == '0.0.0-INSTALL-FAILED'
   }
 
+  def "legacy flat cache offline is not executed or deleted and returns INSTALL-FAILED"() {
+    given:
+    def root = tempDir.resolve('legacy-vs').toFile()
+    OfflineTestSupport.initGitRepo(root)
+    File legacyBin = OfflineTestSupport.installLegacyFlatStubBinary(root, [latestOutput: '9.9.9', nextStableOutput: '9.9.9'])
+    File unrelated = new File(root, '.git-semver/README.md')
+    unrelated.text = 'preserve'
+    def extension = createExtension(root)
+
+    expect:
+    extension.computedVersion.get() == '0.0.0-INSTALL-FAILED'
+    legacyBin.exists()
+    unrelated.exists()
+    unrelated.text == 'preserve'
+  }
+
+  def "binary override runs computedVersion offline and rejects invalid paths"() {
+    given:
+    def root = tempDir.resolve('binary-override-vs').toFile()
+    OfflineTestSupport.initGitRepo(root)
+    File overrideBin = new File(root, 'tools/my-git-semver')
+    OfflineTestSupport.createExecutableStub(overrideBin, [latestOutput: '3.4.5', nextStableOutput: '3.4.5'])
+    def extension = createExtension(root)
+    extension.binary.set(new File('tools/my-git-semver'))
+
+    expect:
+    extension.computedVersion.get() == '3.4.5'
+    !new File(root, '.git-semver').exists()
+    server.requests.isEmpty()
+
+    when:
+    def badExt = createExtension(root)
+    badExt.binary.set(new File(root, 'tools/missing'))
+    badExt.computedVersion.get()
+
+    then:
+    RuntimeException ex = thrown()
+    ex.cause instanceof IllegalArgumentException
+    ex.cause.message.contains('does not exist')
+  }
+
+  def "apiBaseUrl parameter installs from specified local release endpoint"() {
+    given:
+    def root = tempDir.resolve('api-base-vs').toFile()
+    OfflineTestSupport.initGitRepo(root)
+    OS.Family os = OS.getOs('current')
+    OS.Arch arch = OS.getArch('current')
+    String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
+    String assetName = "git-semver_v2.1.0_${os.id}_${arch.id}.tgz"
+    byte[] tgz = OfflineTestSupport.createTgzBytes(tempDir, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "2.1.0"; else printf "2.1.0"; fi\n')
+    server.stubReleaseForAssets('custom-org/git-semver', 'v2.1.0', 'v2.1.0', [(assetName): tgz])
+    GitHubClient.apiBaseUrl = 'https://invalid.example.test'
+
+    def extension = createExtension(root)
+    extension.repository.set('custom-org/git-semver')
+    extension.version.set('v2.1.0')
+    extension.apiBaseUrl.set(server.baseUrl)
+
+    expect:
+    extension.computedVersion.get() == '2.1.0'
+    GitSemverCache.binaryFile(new File(root, '.git-semver'), 'custom-org/git-semver', 'v2.1.0', os, arch).exists()
+  }
+
   def "returns LATEST-FAILED sentinel when latest command exits non-zero"() {
     given:
     def root = tempDir.resolve('latest-fail').toFile()
