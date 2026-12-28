@@ -37,7 +37,6 @@ public class GitSemverInstallation {
 
     File targetDir = GitSemverCache.targetDir(location, canonicalRepo, resolvedOs, resolvedArch)
     List<File> legacyFiles = GitSemverCache.findLegacyFlatBinaries(location)
-    GitSemverCache.warnLegacyFlatBinariesIfPresent(location, legacyFiles, targetDir)
 
     try {
       if (version != 'latest' && !forceRefresh) {
@@ -46,6 +45,8 @@ public class GitSemverInstallation {
           return existing
         }
       }
+
+      GitSemverCache.warnLegacyFlatBinariesIfPresent(location, legacyFiles, targetDir)
 
       def resolved = GitSemverInstallation.resolveArtifact(
         canonicalRepo,
@@ -58,6 +59,9 @@ public class GitSemverInstallation {
       String resolvedVersion = resolved.version
       File targetBinary = GitSemverCache.binaryFile(location, canonicalRepo, resolvedVersion, resolvedOs, resolvedArch)
       if (!forceRefresh && GitSemverCache.verifyCachedBinary(targetBinary, sourceKey, resolvedOs, resolvedArch, resolvedVersion)) {
+        if (version == 'latest') {
+          targetBinary.setLastModified(System.currentTimeMillis())
+        }
         return targetBinary
       }
 
@@ -103,8 +107,12 @@ public class GitSemverInstallation {
     Path workTempDir = Files.createTempDirectory('git-semver-install-')
     Path stagedBinary = null
     try {
-      String archiveFileName = effectiveAssetName ?: 'archive.tgz'
-      Path archivePath = workTempDir.resolve(archiveFileName)
+      String archiveFileName = sanitizeArchiveFileName(effectiveAssetName)
+      Path normalizedTempDir = workTempDir.normalize()
+      Path archivePath = normalizedTempDir.resolve(archiveFileName).normalize()
+      if (!archivePath.startsWith(normalizedTempDir)) {
+        throw new IOException("Invalid archive file name '${effectiveAssetName}': path escapes temporary directory")
+      }
       FileUtils.copyURLToFile(new URL(url), archivePath.toFile(), 120000, 120000)
 
       GitSemverCache.verifyAssetDigest(archivePath.toFile(), assetDigest, effectiveAssetName ?: archiveFileName)
@@ -185,14 +193,34 @@ public class GitSemverInstallation {
     return slashIdx >= 0 ? path.substring(slashIdx + 1) : path
   }
 
+  private static String sanitizeArchiveFileName(String rawName) {
+    if (rawName == null || rawName.trim().isEmpty()) {
+      return 'archive.tgz'
+    }
+    String name = rawName.trim()
+    int lastSlash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'))
+    if (lastSlash >= 0) {
+      name = name.substring(lastSlash + 1)
+    }
+    if (!name || name == '.' || name == '..' || name.contains('..')) {
+      return 'archive.tgz'
+    }
+    return name
+  }
+
   private static Path findExtractedBinary(Path extractDir, String innerName) {
-    Path direct = extractDir.resolve(innerName)
-    if (Files.isRegularFile(direct)) {
+    Path normalizedExtractDir = extractDir.normalize()
+    Path direct = normalizedExtractDir.resolve(innerName).normalize()
+    if (direct.startsWith(normalizedExtractDir) && Files.isRegularFile(direct)) {
       return direct
     }
-    Files.walk(extractDir).withCloseable { stream ->
+    Files.walk(normalizedExtractDir).withCloseable { stream ->
       return stream
-        .filter { Path p -> Files.isRegularFile(p) && p.fileName.toString() == innerName }
+        .filter { Path p ->
+          p.normalize().startsWith(normalizedExtractDir) &&
+            Files.isRegularFile(p) &&
+            p.fileName.toString() == innerName
+        }
         .findFirst()
         .orElse(null)
     }

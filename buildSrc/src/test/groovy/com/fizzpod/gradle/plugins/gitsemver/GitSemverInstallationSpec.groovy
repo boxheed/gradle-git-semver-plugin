@@ -236,4 +236,62 @@ public class GitSemverInstallationSpec extends ProjectSpec {
     legacyBin.exists()
     userFile.exists()
   }
+
+  def "expired latest binary refreshes lastModified on upstream re-verification without re-downloading"() {
+    given:
+    String assetName = 'git-semver_v6.10.0_linux_amd64.tgz'
+    byte[] tgz = OfflineTestSupport.createTgzBytes(workDir, 'git-semver', '#!/bin/sh\necho 6.10.0\n')
+    server.stubReleaseForAssets('PSanetra/git-semver', 'latest', 'v6.10.0', [(assetName): tgz])
+    File location = workDir.resolve('latest-refresh').toFile()
+
+    when:
+    File installed = GitSemverInstallation.install('PSanetra/git-semver', 'amd64', 'linux', 'latest', location)
+    long expiredTime = System.currentTimeMillis() - 120_000L
+    installed.setLastModified(expiredTime)
+
+    then:
+    server.getDownloadCount(assetName) == 1
+    GitSemverInstallation.resolveCachedBinary(location, 'PSanetra/git-semver', 'latest', OS.Arch.AMD64, OS.Family.LINUX, 60_000L) == null
+
+    when:
+    OfflineTestSupport.resetAllCaches()
+    GitHubClient.apiBaseUrl = server.baseUrl
+    File refreshed = GitSemverInstallation.install('PSanetra/git-semver', 'amd64', 'linux', 'latest', location)
+
+    then:
+    refreshed == installed
+    server.getDownloadCount(assetName) == 1
+    installed.lastModified() > expiredTime
+    GitSemverInstallation.resolveCachedBinary(location, 'PSanetra/git-semver', 'latest', OS.Arch.AMD64, OS.Family.LINUX, 60_000L) == installed
+  }
+
+  def "downloadAndInstall sanitizes traversal characters in assetName"() {
+    given:
+    String cleanAsset = 'git-semver_v6.10.0_linux_amd64.tgz'
+    String traversalAsset = '../../evil/git-semver_v6.10.0_linux_amd64.tgz'
+    byte[] tgz = OfflineTestSupport.createTgzBytes(workDir, 'git-semver', '#!/bin/sh\necho safe\n')
+    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(cleanAsset): tgz])
+    File location = workDir.resolve('traversal-cache').toFile()
+    File targetBinary = GitSemverCache.binaryFile(location, 'PSanetra/git-semver', 'v6.10.0', OS.Family.LINUX, OS.Arch.AMD64)
+    String downloadUrl = "${server.baseUrl}/downloads/PSanetra/git-semver/v6.10.0/${cleanAsset}"
+
+    when:
+    File installed = GitSemverInstallation.downloadAndInstall(
+      downloadUrl,
+      targetBinary,
+      OS.Family.LINUX,
+      OS.Arch.AMD64,
+      'PSanetra/git-semver',
+      'psanetra__git-semver',
+      'v6.10.0',
+      traversalAsset,
+      null
+    )
+
+    then:
+    installed == targetBinary
+    installed.exists()
+    installed.text.contains('echo safe')
+    !workDir.resolve('evil').toFile().exists()
+  }
 }
