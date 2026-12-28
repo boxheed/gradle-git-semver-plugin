@@ -1,6 +1,6 @@
 # WO-001: Legacy Binary Parity Tests and Cache-Keying Audit
 
-- **Status:** Approved
+- **Status:** Done
 - **Branch:** `feat/wo-001-legacy-binary-parity-tests`
 
 ## Goal
@@ -62,15 +62,15 @@ Establish a deterministic, 100%-offline characterization and parity test suite (
   7. Unused `GitSemverPluginExtension` properties (`flags`, `binary`) and missing `windows/arm64` in `GitSemverInstallAllTask`.
 
 ## Acceptance Criteria
-- [ ] Running `./scripts/verify.sh` passes end-to-end (Groovy compilation, Spotless formatting, all Spock unit and Gradle TestKit tests, JaCoCo verification, and `validatePlugins`) with exit code `0`.
-- [ ] All unit and Gradle TestKit tests execute deterministically with zero live external network calls (including previously online tests in `GitHubClientSpec`, `GitSemverInstallationSpec`, `GitSemverValueSourceSpec`, and `GitSemverPluginSpec`); no test contacts `api.github.com` or `github.com`.
-- [ ] Automated tests verify release resolution for both `version = "latest"` and pinned release tags, repo URL normalization, OS/arch asset matching, and non-200 / missing-asset error handling against a local offline HTTP stub.
-- [ ] Automated tests verify local `.tgz` extraction into `.git-semver/git-semver_<version>_<os>_<arch>[.exe]`, executable permissions, temp-archive cleanup, cache hit reuse within `ttl`, cache invalidation/re-download after `ttl` expiry, newest-mtime selection, and current legacy `resolveTtl` behavior when version/repo change.
-- [ ] Automated unit and Gradle TestKit functional tests verify `semver`, `nextSemver` (`stable = true` and `stable = false`), `tagSemver` (clean tagging with `prefix` and dirty-tree rejection), `gitStatus`, `gitSemver.computedVersion` (clean, ahead, dirty, `snapshotSuffix`, `GitRepoStatus` fallbacks, and error sentinels/fallbacks), and non-zero binary exit error handling using local stub executables.
-- [ ] `docs/architecture/legacy-binary-cache-audit.md` exists and documents the current locator/downloader/cache paths, keying regex, memoization behavior, and all concrete upgrade gaps (missing `owner/repo` source identity, bypassed version pinning on TTL hit, missing checksum/integrity metadata, prerelease regex gap, archive/binary assumptions) needed by WO-002.
-- [ ] Default plugin production behavior remains unchanged: `GitSemverPluginExtension.repository` still defaults to `PSanetra/git-semver`, `GitHubClient` still defaults to `https://api.github.com`, no legacy SemVer/Git production classes are deleted, no external Maven dependencies are added, no protected paths are modified, and every modified or added source/test file is under 500 lines.
+- [x] Running `./scripts/verify.sh` passes end-to-end (Groovy compilation, Spotless formatting, all Spock unit and Gradle TestKit tests, JaCoCo verification, and `validatePlugins`) with exit code `0`.
+- [x] All unit and Gradle TestKit tests execute deterministically with zero live external network calls (including previously online tests in `GitHubClientSpec`, `GitSemverInstallationSpec`, `GitSemverValueSourceSpec`, and `GitSemverPluginSpec`); no test contacts `api.github.com` or `github.com`.
+- [x] Automated tests verify release resolution for both `version = "latest"` and pinned release tags, repo URL normalization, OS/arch asset matching, and non-200 / missing-asset error handling against a local offline HTTP stub.
+- [x] Automated tests verify local `.tgz` extraction into `.git-semver/git-semver_<version>_<os>_<arch>[.exe]`, executable permissions, temp-archive cleanup, cache hit reuse within `ttl`, cache invalidation/re-download after `ttl` expiry, newest-mtime selection, and current legacy `resolveTtl` behavior when version/repo change.
+- [x] Automated unit and Gradle TestKit functional tests verify `semver`, `nextSemver` (`stable = true` and `stable = false`), `tagSemver` (clean tagging with `prefix` and dirty-tree rejection), `gitStatus`, `gitSemver.computedVersion` (clean, ahead, dirty, `snapshotSuffix`, `GitRepoStatus` fallbacks, and error sentinels/fallbacks), and non-zero binary exit error handling using local stub executables.
+- [x] `docs/architecture/legacy-binary-cache-audit.md` exists and documents the current locator/downloader/cache paths, keying regex, memoization behavior, and all concrete upgrade gaps (missing `owner/repo` source identity, bypassed version pinning on TTL hit, missing checksum/integrity metadata, prerelease regex gap, archive/binary assumptions) needed by WO-002.
+- [x] Default plugin production behavior remains unchanged: `GitSemverPluginExtension.repository` still defaults to `PSanetra/git-semver`, `GitHubClient` still defaults to `https://api.github.com`, no legacy SemVer/Git production classes are deleted, no external Maven dependencies are added, no protected paths are modified, and every modified or added source/test file is under 500 lines.
 
 ## Verification
-- **`./scripts/verify.sh`:** Pending
-- **`/factory-qa` Verdict:** Pending
-- **`/factory-review` Verdict:** Pending
+- **`./scripts/verify.sh`:** PASS (3s) (commit `55b4ee3`)
+- **`/factory-qa` Verdict:** PASS (model: `gemini-4-hydrogen-high`)
+- **`/factory-review` Verdict:** APPROVE (model: `claude-sonnet-5-5-medium`)
