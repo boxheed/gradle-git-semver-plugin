@@ -61,19 +61,22 @@ public class GitSemverInstallation {
         x.binary? x: null
     })
 
-    static def binary = {location, version, os, arch ->
+    private static final Closure BINARY_IMPL = { location, version, os, arch ->
         def name = GitSemverInstallation.getBinaryName(version, os, arch)
         return new File(location, name)
-    }.memoize()
+    }
 
+    static def binary = BINARY_IMPL.memoize()
 
-    static def getBinaryName = {version, os, arch ->
+    private static final Closure GET_BINARY_NAME_IMPL = { version, os, arch ->
         def osId = os.id
         def archId = arch.id
         def extension = os == OS.Family.WINDOWS? ".exe": ""
         def name = "git-semver_${version}_${osId}_${archId}${extension}"
         return name
-    }.memoize()
+    }
+
+    static def getBinaryName = GET_BINARY_NAME_IMPL.memoize()
 
     static def resolveTtl = {  File location, OS.Arch arch, OS.Family os, long ttl ->
         def latestBinary = null
@@ -111,18 +114,32 @@ public class GitSemverInstallation {
         x = x + GitSemverInstallation.resolveArtifact(x.params.repo, x.arch, x.os, x.params.version)
     })
 
-    static def resolveArtifact = { String repo, OS.Arch arch, OS.Family os, String version ->
+    private static final Closure RESOLVE_ARTIFACT_IMPL = { String repo, OS.Arch arch, OS.Family os, String version ->
         def artifact = GitHubClient.resolve(repo, arch, os, version)
         return [url: artifact.url, version: artifact.version]
-    }.memoize()
+    }
 
-    static def os = Loggy.wrap({def x ->
+    static def resolveArtifact = RESOLVE_ARTIFACT_IMPL.memoize()
+
+    private static final Closure OS_IMPL = { def x ->
         x.os = OS.getOs(x.params.os)
         x.os? x: null
-    }.memoize())
+    }
 
-    static def arch = Loggy.wrap({def x ->
+    static def os = Loggy.wrap(OS_IMPL.memoize())
+
+    private static final Closure ARCH_IMPL = { def x ->
         x.arch = OS.getArch(x.params.arch)
         x.arch? x: null
-    }.memoize())
+    }
+
+    static def arch = Loggy.wrap(ARCH_IMPL.memoize())
+
+    static void resetCaches() {
+        binary = BINARY_IMPL.memoize()
+        getBinaryName = GET_BINARY_NAME_IMPL.memoize()
+        resolveArtifact = RESOLVE_ARTIFACT_IMPL.memoize()
+        os = Loggy.wrap(OS_IMPL.memoize())
+        arch = Loggy.wrap(ARCH_IMPL.memoize())
+    }
 }

@@ -2,7 +2,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package com.fizzpod.gradle.plugins.gitsemver
 
-import java.io.ByteArrayOutputStream
 import javax.inject.Inject
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.Property
@@ -128,15 +127,9 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
     }
 
     private boolean checkGitStatus(File projectDir) {
-        def stdout = new ByteArrayOutputStream()
         try {
-            def result = getExecOperations().exec {
-                workingDir projectDir
-                commandLine "git", "status", "--porcelain=v1"
-                standardOutput = stdout
-                ignoreExitValue = true
-            }
-            return result.exitValue == 0 && !stdout.toString().trim().isEmpty()
+            def result = Command.runInDir(getExecOperations(), ["git", "status", "--porcelain=v1"], projectDir)
+            return result.exit == 0 && !result.sout.trim().isEmpty()
         } catch (Exception e) {
             return false
         }
