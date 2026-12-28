@@ -1,3 +1,4 @@
 ## Log
 
 - **2026-12-27 — Factory Onboarding:** Configured `AGENTS.md`, `scripts/verify.sh` (`./gradlew check --console=plain`), Spotless `ratchetFrom` auto-fallback in `build.gradle`, and initial project knowledge base in `docs/wiki/index.md` for `gradle-git-semver-plugin`.
+- [2026-12-28T20:25:00Z] INGEST source="docs/work-orders/WO-001-legacy-binary-parity-tests.md,HEAD(668c14b)" pages_created=4 pages_updated=1 — Distilled WO-001 merge (`668c14b`, 14 files changed): documented `GitHubClient`/`GitSemverInstallation` testability seams and `GitSemverValueSource` `Command.runInDir` refactor, the 100%-offline Spock/TestKit/acceptance parity suite (`OfflineTestSupport`, `GitSemverFunctionalSpec`, `wo001_*.sh`), and the seven legacy binary/cache upgrade-safety gaps in `docs/architecture/legacy-binary-cache-audit.md` ahead of WO-002.

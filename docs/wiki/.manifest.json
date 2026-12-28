@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "last_updated": "2026-12-28T20:25:00Z",
+  "sources": {
+    "repo:boxheed/gradle-git-semver-plugin#docs/work-orders/WO-001-legacy-binary-parity-tests.md": {
+      "content_hash": "sha256:483767725fe7be46c693e8b4b7b372d78202a966c2abd89c629abb3cf0456f6e",
+      "last_ingested": "2026-12-28T20:25:00Z",
+      "pages_produced": [
+        "concepts/binary-resolution-and-caching.md",
+        "concepts/version-computation-and-tasks.md",
+        "concepts/offline-parity-testing.md",
+        "references/wo-001-legacy-binary-parity-tests.md"
+      ],
+      "source_type": "document",
+      "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin#docs/architecture/legacy-binary-cache-audit.md": {
+      "content_hash": "sha256:fc117aba497b4f1fa8b33885b8ae2375d58d1ad484e7391524230c0269dc3d66",
+      "last_ingested": "2026-12-28T20:25:00Z",
+      "pages_produced": [
+        "concepts/binary-resolution-and-caching.md",
+        "concepts/version-computation-and-tasks.md",
+        "references/wo-001-legacy-binary-parity-tests.md"
+      ],
+      "source_type": "document",
+      "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin@668c14b4faabf82975ef16e9a8e9ec02b38baf83": {
+      "content_hash": "sha256:668c14b4faabf82975ef16e9a8e9ec02b38baf83",
+      "last_ingested": "2026-12-28T20:25:00Z",
+      "pages_produced": [
+        "concepts/binary-resolution-and-caching.md",
+        "concepts/version-computation-and-tasks.md",
+        "concepts/offline-parity-testing.md",
+        "references/wo-001-legacy-binary-parity-tests.md"
+      ],
+      "source_type": "git_commit",
+      "project": "gradle-git-semver-plugin"
+    }
+  },
+  "projects": {
+    "gradle-git-semver-plugin": {
+      "source_repo": "github.com/boxheed/gradle-git-semver-plugin",
+      "last_synced": "2026-12-28T20:25:00Z",
+      "last_commit_synced": "668c14b4faabf82975ef16e9a8e9ec02b38baf83",
+      "pages_in_vault": [
+        "index.md",
+        "concepts/binary-resolution-and-caching.md",
+        "concepts/version-computation-and-tasks.md",
+        "concepts/offline-parity-testing.md",
+        "references/wo-001-legacy-binary-parity-tests.md"
+      ]
+    }
+  },
+  "stats": {
+    "total_sources_ingested": 3,
+    "total_pages": 5,
+    "total_projects": 1,
+    "last_full_rebuild": null
+  }
+}
