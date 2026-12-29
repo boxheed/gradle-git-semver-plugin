@@ -83,6 +83,9 @@ class GitSemverPluginSpec extends Specification {
 
     extension.binary instanceof org.gradle.api.provider.Property
     !extension.binary.isPresent()
+
+    extension.apiBaseUrl instanceof org.gradle.api.provider.Property
+    !extension.apiBaseUrl.isPresent()
   }
 
   def "run GitSemverCurrentVersionTask trims output and passes latest args"() {
@@ -181,7 +184,7 @@ class GitSemverPluginSpec extends Specification {
     ex.message == 'Unable to run git-semver'
   }
 
-  def "run GitSemverInstallAllTask downloads all five targets offline"() {
+  def "run GitSemverInstallAllTask downloads all five targets into source-scoped paths with metadata"() {
     setup:
     def root = fsFixture.getCurrentPath().toFile()
     byte[] unixTgz = OfflineTestSupport.createTgzBytes(workDir, 'git-semver', '#!/bin/sh\necho 6.10.0\n')
@@ -202,14 +205,16 @@ class GitSemverPluginSpec extends Specification {
     task.runTask()
 
     then:
-    def files = new File(root, '.git-semver').listFiles()*.name.sort()
-    files == [
-      'git-semver_v6.10.0_darwin_amd64',
-      'git-semver_v6.10.0_darwin_arm64',
-      'git-semver_v6.10.0_linux_amd64',
-      'git-semver_v6.10.0_linux_arm64',
-      'git-semver_v6.10.0_windows_amd64.exe'
-    ]
+    [
+      [OS.Family.LINUX, OS.Arch.AMD64],
+      [OS.Family.LINUX, OS.Arch.ARM64],
+      [OS.Family.MAC, OS.Arch.AMD64],
+      [OS.Family.MAC, OS.Arch.ARM64],
+      [OS.Family.WINDOWS, OS.Arch.AMD64]
+    ].every { pair ->
+      File bin = GitSemverCache.binaryFile(new File(root, '.git-semver'), 'PSanetra/git-semver', 'v6.10.0', pair[0], pair[1])
+      bin.exists() && GitSemverCache.metadataFileFor(bin).exists()
+    }
     server.getDownloadCount('git-semver_v6.10.0_linux_amd64.tgz') == 1
     server.getDownloadCount('git-semver_v6.10.0_linux_arm64.tgz') == 1
     server.getDownloadCount('git-semver_v6.10.0_darwin_amd64.tgz') == 1
@@ -217,7 +222,7 @@ class GitSemverPluginSpec extends Specification {
     server.getDownloadCount('git-semver_v6.10.0_windows_amd64.tgz') == 1
   }
 
-  def "run GitSemverInstallTask downloads offline and then reuses cached binary within ttl"() {
+  def "run GitSemverInstallTask downloads offline into source-scoped cache and reuses verified binary"() {
     setup:
     def root = fsFixture.getCurrentPath().toFile()
     OS.Family os = OS.getOs('current')
@@ -239,7 +244,58 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     server.getDownloadCount(assetName) == 1
-    new File(root, ".git-semver/${GitSemverInstallation.getBinaryName('v6.10.0', os, arch)}").exists()
+    File expected = GitSemverCache.binaryFile(new File(root, '.git-semver'), 'PSanetra/git-semver', 'v6.10.0', os, arch)
+    expected.exists()
+    GitSemverCache.metadataFileFor(expected).exists()
+  }
+
+  def "binary override runs tasks without cache and rejects missing, directory, or non-executable paths"() {
+    setup:
+    def root = fsFixture.getCurrentPath().toFile()
+    OfflineTestSupport.initGitRepo(root)
+    File overrideBin = new File(root, 'tools/custom-semver')
+    OfflineTestSupport.createExecutableStub(overrideBin, [latestOutput: '7.7.7', nextStableOutput: '7.8.0'])
+    Project project = ProjectBuilder.builder().withProjectDir(root).build()
+    new GitSemverPlugin().apply(project)
+    def ext = project.extensions.getByName(GitSemverPlugin.NAME)
+    ext.binary.set(new File('tools/custom-semver'))
+
+    when:
+    def cur = project.getTasksByName(GitSemverCurrentVersionTask.NAME, false).iterator().next()
+    def inst = project.getTasksByName(GitSemverInstallTask.NAME, false).iterator().next()
+    def instAll = project.getTasksByName(GitSemverInstallAllTask.NAME, false).iterator().next()
+    inst.runTask()
+    instAll.runTask()
+    cur.runTask()
+
+    then:
+    cur.currentVersion.get() == '7.7.7'
+    !new File(root, '.git-semver').exists()
+    server.requests.isEmpty()
+
+    when: 'missing file'
+    ext.binary.set(new File(root, 'tools/missing'))
+    cur.runTask()
+    then:
+    IllegalArgumentException missingEx = thrown()
+    missingEx.message.contains('does not exist')
+
+    when: 'directory instead of file'
+    ext.binary.set(new File(root, 'tools'))
+    cur.runTask()
+    then:
+    IllegalArgumentException dirEx = thrown()
+    dirEx.message.contains('not a regular file')
+
+    when: 'non-executable file'
+    File nonExec = new File(root, 'tools/non-exec')
+    nonExec.text = '#!/bin/sh\necho hi\n'
+    nonExec.setExecutable(false)
+    ext.binary.set(nonExec)
+    cur.runTask()
+    then:
+    IllegalArgumentException execEx = thrown()
+    execEx.message.contains('not executable')
   }
 
   def "run GitSemverStatusTask handles clean, dirty, and non-git directories"() {
