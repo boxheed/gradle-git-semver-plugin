@@ -252,6 +252,11 @@ ALT_BLOB = make_rust_tar("v0.9.0", "44.0.0", "44.0.0", None)
 FILES[f"/dl/alt/{ALT_NAME}"] = ALT_BLOB
 FILES["/dl/alt/SHA256SUMS"] = f"{sha256_hex(ALT_BLOB)}  {ALT_NAME}\n".encode("utf-8")
 
+ACME_NAME = "git-semver-v0.5.0-x86_64-unknown-linux-musl.tar.gz"
+ACME_BLOB = make_rust_tar("v0.5.0", "7.0.0", "7.1.0", "minor")
+FILES[f"/dl/acme/{ACME_NAME}"] = ACME_BLOB
+FILES["/dl/acme/SHA256SUMS"] = f"{sha256_hex(ACME_BLOB)}  {ACME_NAME}\n".encode("utf-8")
+
 for os_n in ["linux", "darwin"]:
     for arch_n in ["amd64", "arm64"]:
         lname = f"git-semver_v6.10.0_{os_n}_{arch_n}.tgz"
@@ -290,6 +295,15 @@ class Handler(BaseHTTPRequestHandler):
                 "assets": [
                     {"name": ALT_NAME, "browser_download_url": f"{base}/dl/alt/{ALT_NAME}"},
                     {"name": "SHA256SUMS", "browser_download_url": f"{base}/dl/alt/SHA256SUMS"},
+                ],
+            })
+            return
+        if self.path == "/repos/acme/custom-semver/releases/latest":
+            self.send_json(200, {
+                "tag_name": "v0.5.0",
+                "assets": [
+                    {"name": ACME_NAME, "browser_download_url": f"{base}/dl/acme/{ACME_NAME}"},
+                    {"name": "SHA256SUMS", "browser_download_url": f"{base}/dl/acme/SHA256SUMS"},
                 ],
             })
             return
@@ -679,53 +693,48 @@ case4_assert_strict_json_rejection() {
   }
 }
 
-case5_legacy_fallback_parity() {
+case5_legacy_repository_rejected() {
   local work="$TMP_DIR/cases/case5"
   local dir="$work/consumer"
   local loc_main="$work/loc-main"
-  local cli_log="$work/cli.log"
   qa_clone_dir "$BASE_CONSUMER" "$dir"
-  : >"$cli_log"
-
-  local out
-  out="$(QA_CLI_LOG="$cli_log" GIT_SEMVER_REPOSITORY="PSanetra/git-semver" qa_run_gradle "$dir" printVersion semver nextSemver -PgitSemver.location="$loc_main" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-  echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.1-rc\.1-SNAPSHOT$' || { echo "$out"; exit 1; }
-  echo "$out" | grep -q '^SEMVER_PROP_CURRENT=6\.10\.0$' || { echo "$out"; exit 1; }
-  echo "$out" | grep -q '^NEXT_PROP_NEXT=6\.10\.1-rc\.1$' || { echo "$out"; exit 1; }
-  echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=false$' || { echo "$out"; exit 1; }
-  grep -q "LEGACY latest -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
-  grep -q "LEGACY next --stable=false -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
 
   local legacy_local="$dir/tools/legacy-local"
-  cat >"$legacy_local" <<'EOF'
+  cat >"$legacy_local" <<EOF
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" ]]; then
+touch "$work/legacy_local_executed"
+if [[ "\${1:-}" == "latest" ]]; then
   printf '6.10.0'
-  exit 0
-elif [[ "${1:-}" == "next" ]]; then
-  echo "legacy next error" >&2
-  exit 3
-fi
-EOF
-  chmod +x "$legacy_local"
-  out="$(qa_run_gradle "$dir" printVersion -PdslRepo="PSanetra/git-semver" -PgitSemver.binary="tools/legacy-local")"
-  echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.0$' || { echo "$out"; exit 1; }
-
-  cat >"$legacy_local" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "latest" ]]; then
-  printf '6.10.0'
-elif [[ "${1:-}" == "next" ]]; then
+elif [[ "\${1:-}" == "next" ]]; then
   printf '6.10.2'
 fi
 EOF
-  out="$(qa_run_gradle "$dir" tagSemver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.binary="tools/legacy-local" -PdslPrefix=leg-)"
-  echo "$out" | grep -q '^TAG_PROP_CREATED=leg-6\.10\.2$' || { echo "$out"; exit 1; }
-  echo "$out" | grep -q '^TAG_PROP_KIND=lightweight$' || { echo "$out"; exit 1; }
-  local tag_type_leg
-  tag_type_leg="$(git -C "$dir" cat-file -t refs/tags/leg-6.10.2)"
-  if [[ "$tag_type_leg" != "commit" ]]; then
-    echo "[acceptance] FAIL: Expected lightweight tag object type 'commit' in legacy mode, got '$tag_type_leg'" >&2
+  chmod +x "$legacy_local"
+
+  local out
+  if out="$(GIT_SEMVER_REPOSITORY="PSanetra/git-semver" qa_run_gradle "$dir" printVersion -PgitSemver.location="$loc_main" -PgitSemver.apiBaseUrl="$MOCK_URL" 2>&1)"; then
+    echo "$out"
+    echo "[acceptance] FAIL: PSanetra/git-semver should fail fast in computedVersion" >&2
+    exit 1
+  fi
+  echo "$out" | grep -q 'PSanetra/git-semver' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q 'boxheed/git-semver' || { echo "$out"; exit 1; }
+
+  local task
+  for task in semver nextSemver tagSemver; do
+    if out="$(qa_run_gradle "$dir" "$task" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.binary="tools/legacy-local" -PdslPrefix=leg- 2>&1)"; then
+      echo "$out"
+      echo "[acceptance] FAIL: $task should fail fast for PSanetra/git-semver even with binary override" >&2
+      exit 1
+    fi
+    echo "$out" | grep -q 'PSanetra/git-semver' || { echo "$out"; exit 1; }
+  done
+  [[ ! -e "$work/legacy_local_executed" ]] || {
+    echo "[acceptance] FAIL: legacy-local binary was executed despite PSanetra/git-semver rejection" >&2
+    exit 1
+  }
+  if git -C "$dir" rev-parse -q --verify refs/tags/leg-6.10.2 >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: Lightweight tag leg-6.10.2 must not be created" >&2
     exit 1
   fi
 }
@@ -764,8 +773,8 @@ case6_configuration_cache() {
   echo "$out2" | grep -q '^COMPUTED_VERSION=1\.3\.0-SNAPSHOT$' || { echo "$out2"; exit 1; }
   echo "$out2" | grep -q 'Reusing configuration cache\.' || { echo "$out2"; exit 1; }
 
-  out3="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver")"
-  echo "$out3" | grep -q '^COMPUTED_VERSION=6\.10\.1-SNAPSHOT$' || { echo "$out3"; exit 1; }
+  out3="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="acme/custom-semver")"
+  echo "$out3" | grep -q '^COMPUTED_VERSION=7\.1\.0-SNAPSHOT$' || { echo "$out3"; exit 1; }
   echo "$out3" | grep -q 'Configuration cache entry stored\.' || { echo "$out3"; exit 1; }
 
   out4="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.version=v0.2.0)"
@@ -806,7 +815,7 @@ qa_batch_submit "case4-invalid-enum"          case4_assert_strict_json_rejection
 qa_batch_submit "case4-wrong-type"            case4_assert_strict_json_rejection "wrong-type"       '{"version":true}'             '{"current":"1.2.3","next":"1.2.4","bump":42}'      '{"tag":"v1.2.4","version":"1.2.4","dry_run":"false","kind":"annotated"}'
 qa_batch_submit "case4-trailing-garbage"      case4_assert_strict_json_rejection "trailing-garbage" '{"version":"1.2.3"}garbage'   '{"current":"1.2.3","next":"1.2.4","bump":null}xyz' '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"annotated"}{}'
 qa_batch_submit "case4-nonzero-exit"          case4_assert_strict_json_rejection "nonzero-exit"     '{"version":"1.2.3"}'          '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"annotated"}' 2 2 2
-qa_batch_submit "case5-legacy-fallback"       case5_legacy_fallback_parity
+qa_batch_submit "case5-legacy-rejected"       case5_legacy_repository_rejected
 qa_batch_submit "case6-configuration-cache"   case6_configuration_cache
 qa_batch_wait
 

@@ -339,9 +339,19 @@ case3_ahead_rust_and_legacy() {
 
   local legacy_stub="$dir/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
   write_stub_binary "$legacy_stub" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 0 "$log_file" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
-  out="$(qa_run_gradle "$dir" nextSemver -PqaRepo=PSanetra/git-semver -PqaStable=false)"
-  echo "$out" | grep -q '1\.2\.4-rc\.1' || { echo "$out"; exit 1; }
-  grep -q "next --stable=false -w $dir" "$log_file" || { cat "$log_file"; exit 1; }
+  : >"$log_file"
+  if out="$(qa_run_gradle "$dir" nextSemver -PqaRepo=PSanetra/git-semver -PqaStable=false 2>&1)"; then
+    echo "$out"
+    echo "[acceptance] FAIL: PSanetra/git-semver should fail fast even when psanetra__git-semver cache exists" >&2
+    exit 1
+  fi
+  echo "$out" | grep -q 'PSanetra/git-semver' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q 'boxheed/git-semver' || { echo "$out"; exit 1; }
+  if [[ -s "$log_file" ]]; then
+    echo "[acceptance] FAIL: Legacy cached binary must not be executed for PSanetra/git-semver" >&2
+    cat "$log_file" >&2
+    exit 1
+  fi
 }
 
 case4_dirty_tree() {
@@ -436,7 +446,7 @@ case7a_rust_nonzero_exit() {
   echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
 }
 
-case7b_legacy_nonzero_exit() {
+case7b_psanetra_fail_fast() {
   local work="$TMP_DIR/cases/case7b"
   local dir="$work/consumer"
   local log_file="$work/stub.log"
@@ -445,12 +455,19 @@ case7b_legacy_nonzero_exit() {
   local out
 
   write_stub_binary "$legacy_stub" "1.2.3" "1.2.4" "1.2.4-rc.1" 2 0 "$log_file" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
-  out="$(qa_run_gradle "$dir" printVersion -PqaRepo=PSanetra/git-semver)"
-  echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
-
-  write_stub_binary "$legacy_stub" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 3 "$log_file" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
-  out="$(qa_run_gradle "$dir" printVersion -PqaRepo=PSanetra/git-semver)"
-  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
+  : >"$log_file"
+  if out="$(qa_run_gradle "$dir" printVersion -PqaRepo=PSanetra/git-semver 2>&1)"; then
+    echo "$out"
+    echo "[acceptance] FAIL: PSanetra/git-semver should fail fast in computedVersion" >&2
+    exit 1
+  fi
+  echo "$out" | grep -q 'PSanetra/git-semver' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q 'boxheed/git-semver' || { echo "$out"; exit 1; }
+  if [[ -s "$log_file" ]]; then
+    echo "[acceptance] FAIL: Legacy cached binary must not be executed" >&2
+    cat "$log_file" >&2
+    exit 1
+  fi
 }
 
 case8_expired_ttl() {
@@ -497,7 +514,7 @@ qa_batch_submit "case4-dirty-tree"            case4_dirty_tree
 qa_batch_submit "case5-tag-and-duplicate"     case5_tag_and_duplicate
 qa_batch_submit "case6-ttl-mtime-isolation"   case6_ttl_mtime_and_isolation
 qa_batch_submit "case7a-rust-nonzero-exit"    case7a_rust_nonzero_exit
-qa_batch_submit "case7b-legacy-nonzero-exit"  case7b_legacy_nonzero_exit
+qa_batch_submit "case7b-psanetra-fail-fast"   case7b_psanetra_fail_fast
 qa_batch_submit "case8-expired-ttl"           case8_expired_ttl
 qa_batch_submit "case9-non-git-empty-git"     case9_non_git_and_empty_git
 qa_batch_wait

@@ -92,9 +92,9 @@ qa_publish_plugin_to_m2() {
   cat >"$stub_path" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "current" ]]; then
-  printf '{"version":"9.9.9-qa"}\n'
+  printf '{"version":"9.9.8-qa"}\n'
 elif [[ "${1:-}" == "next" ]]; then
-  printf '{"current":"9.9.9-qa","next":"9.9.9-qa","bump":null}\n'
+  printf '{"current":"9.9.8-qa","next":"9.9.9-qa","bump":"patch"}\n'
 elif [[ "${1:-}" == "tag" ]]; then
   printf '{"tag":"v9.9.9-qa","version":"9.9.9-qa","dry_run":false,"kind":"annotated"}\n'
 else
