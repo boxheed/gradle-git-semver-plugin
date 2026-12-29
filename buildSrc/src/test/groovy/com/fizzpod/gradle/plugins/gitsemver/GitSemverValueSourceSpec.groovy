@@ -137,31 +137,36 @@ class GitSemverValueSourceSpec extends Specification {
     createExtension(root).computedVersion.get() == '1.2.3'
   }
 
-  def "computedVersion uses legacy CLI when repository is PSanetra/git-semver"() {
+  def "computedVersion fails fast with IllegalArgumentException when repository is PSanetra/git-semver"() {
     given:
-    def root = tempDir.resolve('legacy-cli-vs').toFile()
-    OfflineTestSupport.initGitRepo(root)
-    File argsLog = new File(root, 'stub-args.log')
-    OfflineTestSupport.installStubBinary(root, [
-      repository: 'PSanetra/git-semver',
-      argsLog: argsLog,
-      latestOutput: '1.2.3',
-      nextStableOutput: '1.3.0',
-      nextUnstableOutput: '1.3.0-alpha.1'
-    ])
-    def extension = createExtension(root)
-    extension.repository.set('PSanetra/git-semver')
-    extension.stable.set(false)
+    def nonGit = tempDir.resolve('legacy-non-git').toFile()
+    nonGit.mkdirs()
+    def withCacheAndOverride = tempDir.resolve('legacy-with-cache').toFile()
+    OfflineTestSupport.initGitRepo(withCacheAndOverride)
+    OfflineTestSupport.installStubBinary(withCacheAndOverride, [repository: 'PSanetra/git-semver'])
+    File overrideBin = OfflineTestSupport.createExecutableStub(new File(withCacheAndOverride, 'tools/bin'))
 
-    when:
-    String version = extension.computedVersion.get()
+    when: 'configured in non-git directory'
+    def nonGitExt = createExtension(nonGit)
+    nonGitExt.repository.set('PSanetra/git-semver')
+    nonGitExt.computedVersion.get()
 
     then:
-    version == '1.3.0-alpha.1-SNAPSHOT'
-    argsLog.readLines() == [
-      "latest -w ${root.absolutePath}",
-      "next --stable=false -w ${root.absolutePath}"
-    ]
+    RuntimeException nonGitEx = thrown()
+    nonGitEx.cause instanceof IllegalArgumentException
+    nonGitEx.cause.message.contains('PSanetra/git-semver')
+    nonGitEx.cause.message.contains('boxheed/git-semver')
+
+    when: 'configured with URL variant, cached psanetra dir, and binary override'
+    def overrideExt = createExtension(withCacheAndOverride)
+    overrideExt.repository.set('https://github.com/psanetra/git-semver.git')
+    overrideExt.binary.set(overrideBin)
+    overrideExt.computedVersion.get()
+
+    then:
+    RuntimeException overrideEx = thrown()
+    overrideEx.cause instanceof IllegalArgumentException
+    overrideEx.cause.message.contains('boxheed/git-semver')
   }
 
   def "pre-existing psanetra__git-semver cache is not reused by default boxheed/git-semver offline"() {
@@ -314,24 +319,27 @@ class GitSemverValueSourceSpec extends Specification {
     OfflineTestSupport.initGitRepo(root)
     OS.Family os = OS.getOs('current')
     OS.Arch arch = OS.getArch('current')
-    String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
-    String assetName = "git-semver_v2.1.0_${os.id}_${arch.id}.tgz"
-    byte[] tgz = OfflineTestSupport.createTgzBytes(
+    String target = OfflineTestSupport.rustTargetFor(os, arch)
+    String ext = os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'
+    String assetName = "git-semver-v2.1.0-${target}${ext}"
+    byte[] archive = OfflineTestSupport.createRustArchiveBytes(
       tempDir,
-      innerName,
+      'v2.1.0',
+      target,
+      ext,
       StubBinaryFactory.rustStubScript([latestOutput: '2.1.0', nextStableOutput: '2.1.0'])
     )
-    server.stubReleaseForAssets('custom-org/git-semver', 'v2.1.0', 'v2.1.0', [(assetName): tgz])
+    server.stubRustRelease('acme/custom-semver', 'v2.1.0', 'v2.1.0', [(assetName): archive])
     GitHubClient.apiBaseUrl = 'https://invalid.example.test'
 
     def extension = createExtension(root)
-    extension.repository.set('custom-org/git-semver')
+    extension.repository.set('acme/custom-semver')
     extension.version.set('v2.1.0')
     extension.apiBaseUrl.set(server.baseUrl)
 
     expect:
     extension.computedVersion.get() == '2.1.0'
-    GitSemverCache.binaryFile(new File(root, '.git-semver'), 'custom-org/git-semver', 'v2.1.0', os, arch).exists()
+    GitSemverCache.binaryFile(new File(root, '.git-semver'), 'acme/custom-semver', 'v2.1.0', os, arch).exists()
   }
 
   def "returns LATEST-FAILED sentinel when Rust next --json fails or emits invalid JSON"() {
@@ -366,40 +374,4 @@ class GitSemverValueSourceSpec extends Specification {
     createExtension(root).computedVersion.get() == '0.0.0-LATEST-FAILED'
   }
 
-  def "legacy PSanetra/git-semver returns LATEST-FAILED when latest fails and falls back to currentVersion when next fails"() {
-    given:
-    def root = tempDir.resolve('legacy-fallback').toFile()
-    OfflineTestSupport.initGitRepo(root)
-    OfflineTestSupport.installStubBinary(root, [
-      repository: 'PSanetra/git-semver',
-      latestExit: 1,
-      latestErr: 'latest boom'
-    ])
-    def failExt = createExtension(root)
-    failExt.repository.set('PSanetra/git-semver')
-
-    expect:
-    failExt.computedVersion.get() == '0.0.0-LATEST-FAILED'
-
-    when:
-    OfflineTestSupport.installStubBinary(root, [
-      repository: 'PSanetra/git-semver',
-      latestOutput: '1.2.3',
-      nextExit: 1,
-      nextErr: 'next failed'
-    ])
-    def okExt = createExtension(root)
-    okExt.repository.set('PSanetra/git-semver')
-
-    then:
-    okExt.computedVersion.get() == '1.2.3'
-
-    when:
-    new File(root, 'dirty.txt').text = 'dirty'
-    def dirtyExt = createExtension(root)
-    dirtyExt.repository.set('PSanetra/git-semver')
-
-    then:
-    dirtyExt.computedVersion.get() == '1.2.3-SNAPSHOT'
-  }
 }

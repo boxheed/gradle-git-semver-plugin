@@ -76,69 +76,72 @@ class GitHubClientSpec extends Specification {
 
   def "getRelease requests latest release endpoint with expected headers"() {
     given:
-    server.stubReleaseForAssets('PSanetra/git-semver', 'latest', 'v6.10.0', [
-      'git-semver_v6.10.0_linux_amd64.tgz': new byte[0]
+    server.stubRustRelease('boxheed/git-semver', 'latest', 'v0.2.0', [
+      'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz': new byte[0]
     ])
 
     when:
-    def result = GitHubClient.getRelease('PSanetra/git-semver', 'latest')
+    def result = GitHubClient.getRelease('boxheed/git-semver', 'latest')
 
     then:
     result != null
-    result.tag_name == 'v6.10.0'
+    result.tag_name == 'v0.2.0'
     result.assets instanceof List
     server.requests.size() == 1
     server.requests[0].method == 'GET'
-    server.requests[0].path == '/repos/PSanetra/git-semver/releases/latest'
+    server.requests[0].path == '/repos/boxheed/git-semver/releases/latest'
     server.requests[0].accept == 'application/vnd.github+json'
     server.requests[0].apiVersion == '2022-11-28'
   }
 
   def "getRelease requests tag endpoint for pinned versions"() {
     given:
-    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [
-      'git-semver_v6.10.0_linux_amd64.tgz': new byte[0]
+    server.stubRustRelease('acme/custom-semver', 'v0.2.0', 'v0.2.0', [
+      'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz': new byte[0]
     ])
 
     when:
-    def result = GitHubClient.getRelease('PSanetra/git-semver', 'v6.10.0')
+    def result = GitHubClient.getRelease('acme/custom-semver', 'v0.2.0')
 
     then:
-    result.tag_name == 'v6.10.0'
+    result.tag_name == 'v0.2.0'
     server.requests.size() == 1
-    server.requests[0].path == '/repos/PSanetra/git-semver/releases/tags/v6.10.0'
+    server.requests[0].path == '/repos/acme/custom-semver/releases/tags/v0.2.0'
   }
 
   def "resolve extracts assetName and digest and prefers binary over sidecar"() {
     given:
+    String assetName = 'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz'
     String digest = 'sha256:' + ('a' * 64)
-    server.stubReleaseForAssets(
-      'PSanetra/git-semver',
-      'v6.10.0',
-      'v6.10.0',
+    server.stubRustRelease(
+      'acme/custom-semver',
+      'v0.2.0',
+      'v0.2.0',
       [
-        'git-semver_v6.10.0_linux_amd64.tgz.sha256': new byte[0],
-        'git-semver_v6.10.0_linux_amd64.tgz': new byte[0]
+        ("${assetName}.sha256".toString()): new byte[0],
+        (assetName): new byte[0]
       ],
-      ['git-semver_v6.10.0_linux_amd64.tgz': digest]
+      [digestsByName: [(assetName): digest]]
     )
 
     when:
-    def resolved = GitHubClient.resolve('PSanetra/git-semver', OS.Arch.AMD64, OS.Family.LINUX, 'v6.10.0')
+    def resolved = GitHubClient.resolve('acme/custom-semver', OS.Arch.AMD64, OS.Family.LINUX, 'v0.2.0')
 
     then:
-    resolved.version == 'v6.10.0'
-    resolved.assetName == 'git-semver_v6.10.0_linux_amd64.tgz'
+    resolved.version == 'v0.2.0'
+    resolved.assetName == assetName
+    resolved.targetTriple == 'x86_64-unknown-linux-musl'
     resolved.assetDigest == digest
-    resolved.url.endsWith('/downloads/PSanetra/git-semver/v6.10.0/git-semver_v6.10.0_linux_amd64.tgz')
+    resolved.sha256SumsUrl.endsWith('/SHA256SUMS')
+    resolved.url.endsWith("/downloads/acme/custom-semver/v0.2.0/${assetName}")
   }
 
   def "resolve supports per-call apiBaseUrl without mutating global default"() {
     given:
     OfflineTestSupport.OfflineGitHubServer altServer = new OfflineTestSupport.OfflineGitHubServer()
     GitHubClient.apiBaseUrl = 'https://invalid.example.test'
-    altServer.stubReleaseForAssets('other-org/git-semver', 'latest', 'v2.0.0', [
-      'git-semver_v2.0.0_linux_amd64.tgz': new byte[0]
+    altServer.stubRustRelease('other-org/git-semver', 'latest', 'v2.0.0', [
+      'git-semver-v2.0.0-x86_64-unknown-linux-musl.tar.gz': new byte[0]
     ])
 
     when:
@@ -157,20 +160,20 @@ class GitHubClientSpec extends Specification {
   def "getRelease throws IOException for HTTP #statusCode including non-JSON HTML"() {
     given:
     server.stubReleaseRaw(
-      '/repos/PSanetra/git-semver/releases/tags/v9.9.9',
+      '/repos/boxheed/git-semver/releases/tags/v9.9.9',
       statusCode,
       contentType,
       body
     )
 
     when:
-    GitHubClient.getRelease('PSanetra/git-semver', 'v9.9.9')
+    GitHubClient.getRelease('boxheed/git-semver', 'v9.9.9')
 
     then:
     IOException ex = thrown()
     ex.message.contains("status: ${statusCode}")
     ex.message.contains('v9.9.9')
-    ex.message.contains('PSanetra/git-semver')
+    ex.message.contains('boxheed/git-semver')
 
     where:
     statusCode | contentType        | body
@@ -182,26 +185,69 @@ class GitHubClientSpec extends Specification {
 
   def "resolve throws RuntimeException when no asset matches OS and arch"() {
     given:
-    server.stubReleaseForAssets('PSanetra/git-semver', 'latest', 'v6.10.0', [
-      'git-semver_v6.10.0_linux_amd64.tgz': new byte[0]
+    server.stubRustRelease('boxheed/git-semver', 'latest', 'v0.2.0', [
+      'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz': new byte[0]
     ])
 
     when:
-    GitHubClient.resolve('PSanetra/git-semver', OS.Arch.ARM64, OS.Family.WINDOWS, 'latest')
+    GitHubClient.resolve('boxheed/git-semver', OS.Arch.ARM64, OS.Family.WINDOWS, 'latest')
 
     then:
     RuntimeException ex = thrown()
     ex.message == 'Unable to download git-semver'
   }
 
+  def "resolve rejects legacy os_arch asset names without Rust target triple"() {
+    given:
+    server.stubRustRelease('acme/custom-semver', 'v6.10.0', 'v6.10.0', [
+      'git-semver_v6.10.0_linux_amd64.tgz': new byte[0]
+    ])
+
+    when:
+    GitHubClient.resolve('acme/custom-semver', OS.Arch.AMD64, OS.Family.LINUX, 'v6.10.0')
+
+    then:
+    RuntimeException ex = thrown()
+    ex.message == 'Unable to download git-semver'
+  }
+
+  @Unroll
+  def "resolve and getRelease fail fast on legacy repository '#repoInput' with zero HTTP requests"() {
+    when:
+    GitHubClient.resolve(repoInput, OS.Arch.AMD64, OS.Family.LINUX, 'latest')
+
+    then:
+    IllegalArgumentException resolveEx = thrown()
+    resolveEx.message.contains('PSanetra/git-semver')
+    resolveEx.message.contains('boxheed/git-semver')
+    server.requests.isEmpty()
+
+    when:
+    GitHubClient.getRelease(repoInput, 'latest')
+
+    then:
+    IllegalArgumentException releaseEx = thrown()
+    releaseEx.message.contains('PSanetra/git-semver')
+    releaseEx.message.contains('boxheed/git-semver')
+    server.requests.isEmpty()
+
+    where:
+    repoInput << [
+      'PSanetra/git-semver',
+      'psanetra/git-semver',
+      'https://github.com/PSanetra/git-semver',
+      'https://github.com/psanetra/git-semver.git'
+    ]
+  }
+
   def "getRelease caches within TTL and refreshes after TTL expiry without resetCaches"() {
     given:
-    server.stubReleaseForAssets('PSanetra/git-semver', 'latest', 'v6.10.0', [:])
+    server.stubRustRelease('boxheed/git-semver', 'latest', 'v0.2.0', [:])
     GitHubClient.releaseCacheTtlMs = 80L
 
     when:
-    def first = GitHubClient.getRelease('PSanetra/git-semver', 'latest')
-    def second = GitHubClient.getRelease('PSanetra/git-semver', 'latest')
+    def first = GitHubClient.getRelease('boxheed/git-semver', 'latest')
+    def second = GitHubClient.getRelease('boxheed/git-semver', 'latest')
 
     then:
     first == second
@@ -209,13 +255,13 @@ class GitHubClientSpec extends Specification {
 
     when:
     Thread.sleep(120L)
-    GitHubClient.getRelease('PSanetra/git-semver', 'latest')
+    GitHubClient.getRelease('boxheed/git-semver', 'latest')
 
     then:
     server.requests.size() == 2
 
     when:
-    GitHubClient.getRelease('PSanetra/git-semver', 'latest', null, 0L)
+    GitHubClient.getRelease('boxheed/git-semver', 'latest', null, 0L)
 
     then:
     server.requests.size() == 3

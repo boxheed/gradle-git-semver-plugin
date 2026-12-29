@@ -130,6 +130,47 @@ class GitSemverRustInstallationSpec extends Specification {
     'mismatched archive dig'     | [digestsByName: ['git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz': 'sha256:' + ('0' * 64)]]       | 'Integrity check failed for asset'
   }
 
+  @Unroll
+  def "enforces mandatory SHA256SUMS on custom forks when SHA256SUMS is #scenario"() {
+    given:
+    String assetName = 'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz'
+    byte[] archive = OfflineTestSupport.createRustArchiveBytes(
+      workDir, 'v0.2.0', 'x86_64-unknown-linux-musl', '.tar.gz', '#!/bin/sh\necho fork\n'
+    )
+    server.stubRustRelease('acme/custom-semver', 'v0.2.0', 'v0.2.0', [(assetName): archive], opts)
+    File location = workDir.resolve("fork-fail-${scenario.replaceAll('\\s+', '-')}").toFile()
+
+    when:
+    GitSemverInstallation.install('acme/custom-semver', 'amd64', 'linux', 'v0.2.0', location)
+
+    then:
+    RuntimeException ex = thrown()
+    ex.message.contains(expectedError)
+    !location.exists() || location.listFiles().length == 0
+
+    where:
+    scenario    | opts                                                                                     | expectedError
+    'missing'   | [includeSha256Sums: false]                                                               | 'Required SHA256SUMS asset is missing'
+    'malformed' | [sha256SumsContent: 'not-valid\n']                                                       | 'Malformed SHA256SUMS'
+    'mismatch'  | [sha256SumsContent: "${'0' * 64}  git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz\n"] | 'SHA256SUMS integrity check failed'
+  }
+
+  def "rejects release containing only legacy os_arch archive even when SHA256SUMS is present"() {
+    given:
+    String legacyAsset = 'git-semver_v6.10.0_linux_amd64.tgz'
+    byte[] archive = OfflineTestSupport.createTgzBytes(workDir, 'git-semver', '#!/bin/sh\necho legacy\n')
+    server.stubRustRelease('acme/custom-semver', 'v6.10.0', 'v6.10.0', [(legacyAsset): archive])
+    File location = workDir.resolve('legacy-asset-reject').toFile()
+
+    when:
+    GitSemverInstallation.install('acme/custom-semver', 'amd64', 'linux', 'v6.10.0', location)
+
+    then:
+    RuntimeException ex = thrown()
+    ex.message.contains('Unable to download git-semver')
+    !location.exists() || location.listFiles().length == 0
+  }
+
   def "rejects path-traversal archive on boxheed/git-semver without promoting any files"() {
     given:
     String assetName = 'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz'
@@ -182,6 +223,15 @@ class GitSemverRustInstallationSpec extends Specification {
     rustBin.text.contains('echo rust')
     legacyScoped.exists()
     legacyFlat.exists()
-    GitSemverInstallation.resolveCachedBinary(location, 'PSanetra/git-semver', 'v6.10.0', OS.Arch.AMD64, OS.Family.LINUX, 60_000L) == legacyScoped
+
+    when: 'explicitly resolving cached binary for legacy PSanetra/git-semver fails fast'
+    GitSemverInstallation.resolveCachedBinary(location, 'PSanetra/git-semver', 'v6.10.0', OS.Arch.AMD64, OS.Family.LINUX, 60_000L)
+
+    then:
+    IllegalArgumentException ex = thrown()
+    ex.message.contains('PSanetra/git-semver')
+    ex.message.contains('boxheed/git-semver')
+    legacyScoped.exists()
+    legacyFlat.exists()
   }
 }

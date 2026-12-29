@@ -76,7 +76,7 @@ tasks.register('printVersion') {
       .withArguments(args as List<String>)
   }
 
-  def "semver and nextSemver tasks invoke Rust CLI by default and legacy CLI for PSanetra/git-semver"() {
+  def "semver and nextSemver tasks invoke Rust CLI without deprecation warnings by default"() {
     given:
     File argsLog = new File(projectDir, 'stub-args.log')
     OfflineTestSupport.installStubBinary(projectDir, [
@@ -98,40 +98,9 @@ tasks.register('printVersion') {
     rustResult.output.contains('NEXT_CURRENT=1.2.3')
     rustResult.output.contains('NEXT_VERSION=1.3.0')
     rustResult.output.contains('NEXT_BUMP=minor')
+    !rustResult.output.contains('DEPRECATION WARNING')
     argsLog.readLines().any { it == "current --repo ${projectDir.absolutePath} --json" }
     argsLog.readLines().any { it == "next --repo ${projectDir.absolutePath} --json" }
-
-    when:
-    argsLog.text = ''
-    writeBuildFile('gitSemver { stable = false }')
-    BuildResult rustStableFalseResult = runner('nextSemver', '--console=plain').build()
-
-    then:
-    rustStableFalseResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
-    rustStableFalseResult.output.contains('1.3.0')
-    argsLog.readLines().every { it == "next --repo ${projectDir.absolutePath} --json" }
-
-    when:
-    argsLog.text = ''
-    OfflineTestSupport.installStubBinary(projectDir, [
-      repository: 'PSanetra/git-semver',
-      argsLog: argsLog,
-      latestOutput: '1.2.3',
-      nextStableOutput: '1.3.0',
-      nextUnstableOutput: '1.3.0-alpha.1'
-    ])
-    writeBuildFile("gitSemver { repository = 'PSanetra/git-semver'; stable = false }")
-    BuildResult legacyResult = runner('semver', 'nextSemver', '--console=plain').build()
-
-    then:
-    legacyResult.task(':semver').outcome == TaskOutcome.SUCCESS
-    legacyResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
-    legacyResult.output.contains('1.3.0-alpha.1')
-    legacyResult.output.contains('NEXT_CURRENT=null')
-    legacyResult.output.contains('NEXT_VERSION=1.3.0-alpha.1')
-    legacyResult.output.contains('NEXT_BUMP=null')
-    argsLog.readLines().any { it == "latest -w ${projectDir.absolutePath}" }
-    argsLog.readLines().any { it == "next --stable=false -w ${projectDir.absolutePath}" }
   }
 
   def "gitStatus reports clean and dirty working trees"() {

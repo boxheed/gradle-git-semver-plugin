@@ -52,9 +52,6 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
   abstract Property<Long> getTtl()
 
   @Input
-  abstract Property<Boolean> getStable()
-
-  @Input
   @OptionalTask
   abstract Property<String> getDefaultVersion()
 
@@ -95,7 +92,6 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
     context.os = getOs().getOrNull()
     context.arch = getArch().getOrNull()
     context.ttl = getTtl().get()
-    context.stable = getStable().get()
     context.defaultVersion = getDefaultVersion().getOrElse(GitSemverPluginExtension.DEFAULT_VERSION)
     context.binaryOverride = getBinary().getOrNull()?.asFile
     context.apiBaseUrl = getApiBaseUrl().getOrNull()
@@ -109,13 +105,13 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
     if (context == null) {
       throw new RuntimeException('Unable to run git-semver: missing execution context')
     }
+    GitSemverReleaseTarget.assertSupportedRepository(context.repository as String)
     def repoStatus = GitRepoStatus.inspect(execOperations, context.projectDir)
     if (repoStatus != GitRepoStatus.State.VALID) {
       Loggy.warn(repoStatus.warningMessage(context.projectDir))
       return context.defaultVersion ?: GitSemverPluginExtension.DEFAULT_VERSION
     }
-    boolean legacy = GitSemverReleaseTarget.isLegacyRepository(context.repository as String)
-    context.mode = legacy ? 'latest' : 'current'
+    context.mode = 'current'
     def resolved = Optional.ofNullable(context)
       .map { x -> GitSemverInstallTask.location(x) }
       .map { x -> GitSemverInstallTask.ttl(x) }
@@ -131,9 +127,6 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
       )
     }
     String stdout = (executed.sout ?: '').toString()
-    if (legacy) {
-      return stdout.trim()
-    }
     try {
       return GitSemverJsonParser.parseCurrent(stdout).version
     } catch (IllegalArgumentException e) {
@@ -145,16 +138,10 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
   static def command = Loggy.wrap({ x ->
     def commandParts = []
     commandParts.add(x.binary.getAbsolutePath())
-    if (GitSemverReleaseTarget.isLegacyRepository(x.repository as String)) {
-      commandParts.add('latest')
-      commandParts.add('-w')
-      commandParts.add(x.projectDir.getAbsolutePath())
-    } else {
-      commandParts.add('current')
-      commandParts.add('--repo')
-      commandParts.add(x.projectDir.getAbsolutePath())
-      commandParts.add('--json')
-    }
+    commandParts.add('current')
+    commandParts.add('--repo')
+    commandParts.add(x.projectDir.getAbsolutePath())
+    commandParts.add('--json')
     x.commandParts = commandParts
     return x
   })

@@ -21,8 +21,6 @@ public abstract class GitSemverInstallTask extends DefaultTask {
 
   public static final String NAME = 'installSemver'
 
-  public static final String GITSEMVER_INSTALL_DIR = '.git-semver'
-
   @PathSensitive(PathSensitivity.RELATIVE)
   @InputDirectory
   abstract DirectoryProperty getProjectDir()
@@ -83,6 +81,9 @@ public abstract class GitSemverInstallTask extends DefaultTask {
   }
 
   public static Map run(Map context) {
+    if (context != null) {
+      GitSemverReleaseTarget.assertSupportedRepository(context.repository as String)
+    }
     return Optional.ofNullable(context)
       .map { x -> GitSemverInstallTask.location(x) }
       .map { x -> GitSemverInstallTask.ttl(x) }

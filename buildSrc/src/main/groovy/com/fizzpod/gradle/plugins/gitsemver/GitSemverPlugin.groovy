@@ -49,7 +49,6 @@ public class GitSemverPlugin implements Plugin<Project> {
       it.os.set(extension.os)
       it.arch.set(extension.arch)
       it.ttl.set(extension.ttl)
-      it.stable.set(extension.stable)
       it.defaultVersion.set(extension.defaultVersion)
       it.binary.fileProvider(resolvedBinary)
       it.apiBaseUrl.set(extension.apiBaseUrl)
@@ -64,7 +63,6 @@ public class GitSemverPlugin implements Plugin<Project> {
       it.os.set(extension.os)
       it.arch.set(extension.arch)
       it.ttl.set(extension.ttl)
-      it.stable.set(extension.stable)
       it.defaultVersion.set(extension.defaultVersion)
       it.binary.fileProvider(resolvedBinary)
       it.apiBaseUrl.set(extension.apiBaseUrl)
@@ -84,10 +82,19 @@ public class GitSemverPlugin implements Plugin<Project> {
       it.os.set(extension.os)
       it.arch.set(extension.arch)
       it.ttl.set(extension.ttl)
-      it.stable.set(extension.stable)
       it.prefix.set(extension.prefix)
       it.binary.fileProvider(resolvedBinary)
       it.apiBaseUrl.set(extension.apiBaseUrl)
+    }
+
+    project.afterEvaluate {
+      String flagsValue = extension.flags.getOrNull()
+      if (flagsValue != null && !flagsValue.trim().isEmpty()) {
+        Loggy.warn("DEPRECATION WARNING: 'gitSemver.flags' is deprecated and unused; remove it from your build configuration.")
+      }
+      if (!extension.stable.getOrElse(true)) {
+        Loggy.warn("DEPRECATION WARNING: 'gitSemver.stable' is deprecated and has no effect; remove it from your build configuration.")
+      }
     }
   }
 }

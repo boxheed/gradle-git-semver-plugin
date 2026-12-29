@@ -262,52 +262,55 @@ tasks.register('printConfig') {
     GitSemverCache.deleteRecursively(absCacheEnv?.toPath())
   }
 
-  def "default boxheed/git-semver isolates against psanetra__git-semver and legacy flat cache while allowing PSanetra fallback"() {
+  def "default boxheed/git-semver isolates against psanetra__git-semver and legacy flat cache while custom forks use SHA256SUMS"() {
     given:
     OS.Family os = OS.getOs('current')
     OS.Arch arch = OS.getArch('current')
     String target = OfflineTestSupport.rustTargetFor(os, arch)
     String ext = os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'
-    String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
     String rustAsset = "git-semver-v0.2.0-${target}${ext}"
-    String legacyAsset = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
+    String forkAsset = "git-semver-v0.3.0-${target}${ext}"
     byte[] rustArchive = OfflineTestSupport.createRustArchiveBytes(
       projectPath, 'v0.2.0', target, ext, StubBinaryFactory.rustStubScript([latestOutput: '0.2.0', nextStableOutput: '0.2.0'])
     )
-    byte[] legacyArchive = OfflineTestSupport.createTgzBytes(
-      projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "6.10.0"; else printf "6.10.0"; fi\n'
+    byte[] forkArchive = OfflineTestSupport.createRustArchiveBytes(
+      projectPath, 'v0.3.0', target, ext, StubBinaryFactory.rustStubScript([latestOutput: '0.3.0', nextStableOutput: '0.3.0'])
     )
 
-    File legacyBin = OfflineTestSupport.installLegacyFlatStubBinary(projectDir, [latestOutput: '9.9.9', nextStableOutput: '9.9.9'])
+    File legacyScoped = OfflineTestSupport.installStubBinary(projectDir, [repository: 'PSanetra/git-semver', toolVersion: 'v6.10.0', latestOutput: '8.8.8', nextStableOutput: '8.8.8'])
+    File legacyFlat = OfflineTestSupport.installLegacyFlatStubBinary(projectDir, [latestOutput: '9.9.9', nextStableOutput: '9.9.9'])
     File userNote = new File(projectDir, '.git-semver/README.md')
     userNote.text = 'preserve me'
     writeBuildFile()
 
-    when: 'offline legacy flat cache fails with INSTALL-FAILED and preserves files'
+    when: 'offline legacy caches fail with INSTALL-FAILED and preserve files'
     BuildResult offlineRes = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '--console=plain').build()
 
     then:
     offlineRes.output.contains('PROJECT_VERSION=0.0.0-INSTALL-FAILED')
-    legacyBin.exists()
+    offlineRes.output.contains('Ignoring legacy flat git-semver cache file(s)')
+    legacyScoped.exists()
+    legacyFlat.exists()
     userNote.exists()
     userNote.text == 'preserve me'
 
-    when: 'server provides boxheed/git-semver (Rust + SHA256SUMS) and PSanetra/git-semver (legacy .tgz + digest)'
+    when: 'server provides boxheed/git-semver and custom Rust fork (both with SHA256SUMS)'
     server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', [(rustAsset): rustArchive])
-    String legacyDigest = 'sha256:' + OfflineTestSupport.sha256Hex(legacyArchive)
-    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(legacyAsset): legacyArchive], [(legacyAsset): legacyDigest])
-    BuildResult legacyRes = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.repository=PSanetra/git-semver', '-PgitSemver.version=v6.10.0', '--console=plain').build()
+    server.stubRustRelease('acme/custom-semver', 'v0.3.0', 'v0.3.0', [(forkAsset): forkArchive])
     BuildResult rustRes = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.version=v0.2.0', '--console=plain').build()
+    BuildResult forkRes = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.repository=acme/custom-semver', '-PgitSemver.version=v0.3.0', '--console=plain').build()
 
     then:
-    legacyRes.output.contains('PROJECT_VERSION=6.10.0')
-    legacyRes.output.contains('Ignoring legacy flat git-semver cache file(s)')
     rustRes.output.contains('CFG_REPO=boxheed/git-semver')
     rustRes.output.contains('PROJECT_VERSION=0.2.0')
-    legacyBin.exists()
+    rustRes.output.contains('Ignoring legacy flat git-semver cache file(s)')
+    forkRes.output.contains('CFG_REPO=acme/custom-semver')
+    forkRes.output.contains('PROJECT_VERSION=0.3.0')
+    legacyScoped.exists()
+    legacyFlat.exists()
     userNote.exists()
-    GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'PSanetra/git-semver', 'v6.10.0', os, arch).exists()
     GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'boxheed/git-semver', 'v0.2.0', os, arch).exists()
+    GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'acme/custom-semver', 'v0.3.0', os, arch).exists()
   }
 
   def "configuration cache reuses unchanged builds and invalidates when overrides change"() {

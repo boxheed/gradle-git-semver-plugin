@@ -121,7 +121,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 os_id, arch_id, log_path, port_file = sys.argv[1:5]
 LOG_LOCK = threading.Lock()
 
-def make_tgz(latest_out, next_out):
+def make_targz(latest_out, next_out):
     buf = io.BytesIO()
     script = (
         "#!/usr/bin/env bash\n"
@@ -134,10 +134,6 @@ def make_tgz(latest_out, next_out):
         "  else\n"
         "    exit 9\n"
         "  fi\n"
-        "elif [[ \"$cmd\" == \"latest\" || \"$cmd\" == \"current\" ]]; then\n"
-        f"  printf '%s' '{latest_out}'\n"
-        "elif [[ \"$cmd\" == \"next\" ]]; then\n"
-        f"  printf '%s' '{next_out}'\n"
         "else\n"
         "  exit 9\n"
         "fi\n"
@@ -156,18 +152,43 @@ def make_tgz(latest_out, next_out):
     sha = hashlib.sha256(data).hexdigest()
     return data, sha
 
-TGZ_PSANETRA_610, SHA_PSANETRA_610 = make_tgz("1.2.3", "1.2.3")
-TGZ_PSANETRA_RC1, SHA_PSANETRA_RC1 = make_tgz("2.0.0-rc.1", "2.0.0-rc.1")
-TGZ_OTHER_610, SHA_OTHER_610 = make_tgz("99.0.0", "99.0.0")
-TGZ_BAD_DIGEST, _ = make_tgz("55.0.0", "55.0.0")
-TGZ_ALT_SERVER, SHA_ALT_SERVER = make_tgz("44.0.0", "44.0.0")
+def rust_target_for(os_n, arch_n):
+    return {
+        ("linux", "amd64"): "x86_64-unknown-linux-musl",
+        ("linux", "arm64"): "aarch64-unknown-linux-gnu",
+        ("darwin", "amd64"): "x86_64-apple-darwin",
+        ("darwin", "arm64"): "aarch64-apple-darwin",
+    }[(os_n, arch_n)]
+
+RUST_TARGET = rust_target_for(os_id, arch_id)
+
+TGZ_ACME_020, SHA_ACME_020 = make_targz("1.2.3", "1.2.3")
+TGZ_ACME_RC1, SHA_ACME_RC1 = make_targz("2.0.0-rc.1", "2.0.0-rc.1")
+TGZ_OTHER_020, SHA_OTHER_020 = make_targz("99.0.0", "99.0.0")
+TGZ_BAD_DIGEST, SHA_BAD_DIGEST = make_targz("55.0.0", "55.0.0")
+TGZ_ALT_SERVER, SHA_ALT_SERVER = make_targz("44.0.0", "44.0.0")
+TGZ_BOXHEED_020, SHA_BOXHEED_020 = make_targz("1.2.3", "1.2.3")
+
+ASSET_ACME_020 = f"git-semver-v0.2.0-{RUST_TARGET}.tar.gz"
+ASSET_ACME_RC1 = f"git-semver-v1.0.0-rc.1-{RUST_TARGET}.tar.gz"
+ASSET_OTHER_020 = f"git-semver-v0.2.0-{RUST_TARGET}.tar.gz"
+ASSET_BAD_DIGEST = f"git-semver-v1.0.0-{RUST_TARGET}.tar.gz"
+ASSET_ALT_SERVER = f"git-semver-v0.2.0-{RUST_TARGET}.tar.gz"
+ASSET_BOXHEED_020 = f"git-semver-v0.2.0-{RUST_TARGET}.tar.gz"
 
 ARCHIVES = {
-    "/dl/psanetra_v6.10.0.tgz": TGZ_PSANETRA_610,
-    "/dl/psanetra_v1.0.0-rc.1.tgz": TGZ_PSANETRA_RC1,
-    "/dl/other_v6.10.0.tgz": TGZ_OTHER_610,
-    "/dl/bad_v1.0.0.tgz": TGZ_BAD_DIGEST,
-    "/dl/alt_v6.10.0.tgz": TGZ_ALT_SERVER,
+    f"/dl/{ASSET_ACME_020}": TGZ_ACME_020,
+    "/dl/acme_020_SHA256SUMS": f"{SHA_ACME_020}  {ASSET_ACME_020}\n".encode("utf-8"),
+    f"/dl/rc1/{ASSET_ACME_RC1}": TGZ_ACME_RC1,
+    "/dl/rc1/SHA256SUMS": f"{SHA_ACME_RC1}  {ASSET_ACME_RC1}\n".encode("utf-8"),
+    f"/dl/other/{ASSET_OTHER_020}": TGZ_OTHER_020,
+    "/dl/other/SHA256SUMS": f"{SHA_OTHER_020}  {ASSET_OTHER_020}\n".encode("utf-8"),
+    f"/dl/bad/{ASSET_BAD_DIGEST}": TGZ_BAD_DIGEST,
+    "/dl/bad/SHA256SUMS": f"{SHA_BAD_DIGEST}  {ASSET_BAD_DIGEST}\n".encode("utf-8"),
+    f"/dl/alt/{ASSET_ALT_SERVER}": TGZ_ALT_SERVER,
+    "/dl/alt/SHA256SUMS": f"{SHA_ALT_SERVER}  {ASSET_ALT_SERVER}\n".encode("utf-8"),
+    f"/dl/boxheed/{ASSET_BOXHEED_020}": TGZ_BOXHEED_020,
+    "/dl/boxheed/SHA256SUMS": f"{SHA_BOXHEED_020}  {ASSET_BOXHEED_020}\n".encode("utf-8"),
 }
 
 class Handler(BaseHTTPRequestHandler):
@@ -186,7 +207,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         base = f"http://127.0.0.1:{self.server.server_port}"
-        asset_name = f"git-semver_{{ver}}_{os_id}_{arch_id}.tgz"
         path = re.sub(r"^/scope/[^/]+", "", self.path)
 
         if path in ARCHIVES:
@@ -199,51 +219,95 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path in (
-            "/repos/PSanetra/git-semver/releases/latest",
-            "/repos/PSanetra/git-semver/releases/tags/v6.10.0",
+            "/repos/acme/custom-semver/releases/latest",
+            "/repos/acme/custom-semver/releases/tags/v0.2.0",
         ):
             self.send_json(200, {
-                "tag_name": "v6.10.0",
-                "assets": [{
-                    "name": asset_name.format(ver="v6.10.0"),
-                    "browser_download_url": f"{base}/dl/psanetra_v6.10.0.tgz",
-                    "digest": f"sha256:{SHA_PSANETRA_610}",
-                }],
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {
+                        "name": ASSET_ACME_020,
+                        "browser_download_url": f"{base}/dl/{ASSET_ACME_020}",
+                        "digest": f"sha256:{SHA_ACME_020}",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": f"{base}/dl/acme_020_SHA256SUMS",
+                    },
+                ],
             })
             return
 
-        if path == "/repos/PSanetra/git-semver/releases/tags/v1.0.0-rc.1":
+        if path == "/repos/acme/custom-semver/releases/tags/v1.0.0-rc.1":
             self.send_json(200, {
                 "tag_name": "v1.0.0-rc.1",
-                "assets": [{
-                    "name": asset_name.format(ver="v1.0.0-rc.1"),
-                    "browser_download_url": f"{base}/dl/psanetra_v1.0.0-rc.1.tgz",
-                }],
+                "assets": [
+                    {
+                        "name": ASSET_ACME_RC1,
+                        "browser_download_url": f"{base}/dl/rc1/{ASSET_ACME_RC1}",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": f"{base}/dl/rc1/SHA256SUMS",
+                    },
+                ],
+            })
+            return
+
+        if path in (
+            "/repos/boxheed/git-semver/releases/latest",
+            "/repos/boxheed/git-semver/releases/tags/v0.2.0",
+        ):
+            self.send_json(200, {
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {
+                        "name": ASSET_BOXHEED_020,
+                        "browser_download_url": f"{base}/dl/boxheed/{ASSET_BOXHEED_020}",
+                        "digest": f"sha256:{SHA_BOXHEED_020}",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": f"{base}/dl/boxheed/SHA256SUMS",
+                    },
+                ],
             })
             return
 
         if path in (
             "/repos/other-org/git-semver/releases/latest",
-            "/repos/other-org/git-semver/releases/tags/v6.10.0",
+            "/repos/other-org/git-semver/releases/tags/v0.2.0",
         ):
             self.send_json(200, {
-                "tag_name": "v6.10.0",
-                "assets": [{
-                    "name": asset_name.format(ver="v6.10.0"),
-                    "browser_download_url": f"{base}/dl/other_v6.10.0.tgz",
-                    "digest": f"sha256:{SHA_OTHER_610}",
-                }],
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {
+                        "name": ASSET_OTHER_020,
+                        "browser_download_url": f"{base}/dl/other/{ASSET_OTHER_020}",
+                        "digest": f"sha256:{SHA_OTHER_020}",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": f"{base}/dl/other/SHA256SUMS",
+                    },
+                ],
             })
             return
 
         if path == "/repos/bad-digest/git-semver/releases/latest":
             self.send_json(200, {
                 "tag_name": "v1.0.0",
-                "assets": [{
-                    "name": asset_name.format(ver="v1.0.0"),
-                    "browser_download_url": f"{base}/dl/bad_v1.0.0.tgz",
-                    "digest": "sha256:" + ("0" * 64),
-                }],
+                "assets": [
+                    {
+                        "name": ASSET_BAD_DIGEST,
+                        "browser_download_url": f"{base}/dl/bad/{ASSET_BAD_DIGEST}",
+                        "digest": "sha256:" + ("0" * 64),
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": f"{base}/dl/bad/SHA256SUMS",
+                    },
+                ],
             })
             return
 
@@ -256,14 +320,20 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
 
-        if path == "/alt/repos/PSanetra/git-semver/releases/latest":
+        if path == "/alt/repos/acme/custom-semver/releases/latest":
             self.send_json(200, {
-                "tag_name": "v6.10.0",
-                "assets": [{
-                    "name": asset_name.format(ver="v6.10.0"),
-                    "browser_download_url": f"{base}/dl/alt_v6.10.0.tgz",
-                    "digest": f"sha256:{SHA_ALT_SERVER}",
-                }],
+                "tag_name": "v0.2.0",
+                "assets": [
+                    {
+                        "name": ASSET_ALT_SERVER,
+                        "browser_download_url": f"{base}/dl/alt/{ASSET_ALT_SERVER}",
+                        "digest": f"sha256:{SHA_ALT_SERVER}",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": f"{base}/dl/alt/SHA256SUMS",
+                    },
+                ],
             })
             return
 
@@ -313,13 +383,13 @@ case2_source_scoped_and_isolation() {
   qa_clone_dir "$BASE_CONSUMER" "$dir"
 
   local out
-  out="$(qa_run_gradle "$dir" installSemver semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc_main" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  out="$(qa_run_gradle "$dir" installSemver semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc_main" -PgitSemver.apiBaseUrl="$MOCK_URL")"
   echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 
-  local psanetra_bin="$loc_main/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
-  local psanetra_meta="${psanetra_bin}.meta.json"
-  [[ -x "$psanetra_bin" ]] || { echo "Missing expected binary: $psanetra_bin" >&2; exit 1; }
-  [[ -f "$psanetra_meta" ]] || { echo "Missing expected metadata: $psanetra_meta" >&2; exit 1; }
+  local acme_bin="$loc_main/acme__custom-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}"
+  local acme_meta="${acme_bin}.meta.json"
+  [[ -x "$acme_bin" ]] || { echo "Missing expected binary: $acme_bin" >&2; exit 1; }
+  [[ -f "$acme_meta" ]] || { echo "Missing expected metadata: $acme_meta" >&2; exit 1; }
 
   if find "$loc_main" -maxdepth 3 \( -name 'LICENSE' -o -name 'README.md' -o -name 'tmp_*' \) | grep -q .; then
     echo "[acceptance] FAIL: Leftover archive/temp files found in $loc_main" >&2
@@ -327,29 +397,36 @@ case2_source_scoped_and_isolation() {
     exit 1
   fi
 
-  python3 - "$psanetra_bin" "$psanetra_meta" "$OS_ID" "$ARCH_ID" "$MOCK_URL" <<'PY'
+  python3 - "$acme_bin" "$acme_meta" "$OS_ID" "$ARCH_ID" "$MOCK_URL" <<'PY'
 import hashlib, json, os, sys
 bin_path, meta_path, os_id, arch_id, mock_url = sys.argv[1:]
+rust_target = {
+    ("linux", "amd64"): "x86_64-unknown-linux-musl",
+    ("linux", "arm64"): "aarch64-unknown-linux-gnu",
+    ("darwin", "amd64"): "x86_64-apple-darwin",
+    ("darwin", "arm64"): "aarch64-apple-darwin",
+}[(os_id, arch_id)]
 with open(bin_path, "rb") as fh:
     actual_sha = hashlib.sha256(fh.read()).hexdigest()
 with open(meta_path, "r", encoding="utf-8") as fh:
     m = json.load(fh)
 assert m["schemaVersion"] == 1, m
-assert m["repository"] == "PSanetra/git-semver", m
-assert m["sourceKey"] == "psanetra__git-semver", m
-assert m["version"] == "v6.10.0", m
+assert m["repository"] == "acme/custom-semver", m
+assert m["sourceKey"] == "acme__custom-semver", m
+assert m["version"] == "v0.2.0", m
 assert m["os"] == os_id, m
 assert m["arch"] == arch_id, m
 assert m["binaryName"] == os.path.basename(bin_path), m
 assert m["binarySha256"] == actual_sha, m
 assert isinstance(m["assetDigest"], str) and m["assetDigest"].startswith("sha256:"), m
-assert m["assetName"] == f"git-semver_v6.10.0_{os_id}_{arch_id}.tgz", m
-assert m["downloadUrl"] == f"{mock_url}/dl/psanetra_v6.10.0.tgz", m
+assert m["assetName"] == f"git-semver-v0.2.0-{rust_target}.tar.gz", m
+assert m["downloadUrl"] == f"{mock_url}/dl/git-semver-v0.2.0-{rust_target}.tar.gz", m
+assert "SHA256SUMS" in (m.get("checksumSource") or ""), m
 assert isinstance(m["installedAt"], int) and m["installedAt"] > 0, m
 PY
 
   # URL variant maps to same cache key offline without hitting mock server (scoped route check)
-  out="$(qa_run_gradle "$dir" semver -PgitSemver.location="$loc_main" -PgitSemver.repository="https://github.com/PSanetra/git-semver.git" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL/scope/c2-url-hit")"
+  out="$(qa_run_gradle "$dir" semver -PgitSemver.location="$loc_main" -PgitSemver.repository="https://github.com/acme/custom-semver.git" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL/scope/c2-url-hit")"
   echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
   if grep -q '/scope/c2-url-hit/' "$MOCK_LOG"; then
     echo "[acceptance] FAIL: Expected cache hit for URL variant without HTTP calls" >&2
@@ -357,14 +434,14 @@ PY
     exit 1
   fi
 
-  # Different repository with identical version tag v6.10.0 isolates completely
-  out="$(qa_run_gradle "$dir" installSemver semver -PgitSemver.location="$loc_main" -PgitSemver.repository="other-org/git-semver" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  # Different repository with identical version tag v0.2.0 isolates completely
+  out="$(qa_run_gradle "$dir" installSemver semver -PgitSemver.location="$loc_main" -PgitSemver.repository="other-org/git-semver" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
   echo "$out" | grep -q '99\.0\.0' || { echo "$out"; exit 1; }
-  local other_bin="$loc_main/other-org__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+  local other_bin="$loc_main/other-org__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}"
   [[ -x "$other_bin" ]] || { echo "Missing other-org binary: $other_bin" >&2; exit 1; }
 
-  # Switch back to PSanetra/git-semver -> runs 1.2.3, not 99.0.0
-  out="$(qa_run_gradle "$dir" semver -PgitSemver.location="$loc_main" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.version=v6.10.0)"
+  # Switch back to acme/custom-semver -> runs 1.2.3, not 99.0.0
+  out="$(qa_run_gradle "$dir" semver -PgitSemver.location="$loc_main" -PgitSemver.repository="acme/custom-semver" -PgitSemver.version=v0.2.0)"
   echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 }
 
@@ -375,29 +452,30 @@ case3_prerelease_and_sidecars() {
   qa_clone_dir "$BASE_CONSUMER" "$dir"
 
   local out
-  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v1.0.0-rc.1 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v1.0.0-rc.1 -PgitSemver.apiBaseUrl="$MOCK_URL")"
   echo "$out" | grep -q '2\.0\.0-rc\.1' || { echo "$out"; exit 1; }
-  local rc1_meta="$loc/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v1.0.0-rc.1_${OS_ID}_${ARCH_ID}.meta.json"
+  local rc1_meta="$loc/acme__custom-semver/${OS_ID}_${ARCH_ID}/git-semver_v1.0.0-rc.1_${OS_ID}_${ARCH_ID}.meta.json"
   python3 - "$rc1_meta" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     m = json.load(fh)
 assert m["version"] == "v1.0.0-rc.1", m
-assert m["assetDigest"] is None, m
+assert isinstance(m["assetDigest"], str) and m["assetDigest"].startswith("sha256:"), m
+assert "SHA256SUMS" in (m.get("checksumSource") or ""), m
 PY
 
-  if qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.9.0 >/dev/null 2>&1; then
+  if qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.9.0 >/dev/null 2>&1; then
     echo "[acceptance] FAIL: Uncached pinned version v6.9.0 unexpectedly succeeded offline" >&2
     exit 1
   fi
 
-  local sidecar_dir="$loc/psanetra__git-semver/${OS_ID}_${ARCH_ID}"
+  local sidecar_dir="$loc/acme__custom-semver/${OS_ID}_${ARCH_ID}"
   printf '{"fake":true}\n' >"$sidecar_dir/zzz_newer.meta.json"
   printf 'deadbeef\n' >"$sidecar_dir/git-semver_v9.9.9_${OS_ID}_${ARCH_ID}.sha256"
   printf 'garbage\n' >"$sidecar_dir/tmp_partial.tgz"
   chmod +x "$sidecar_dir/zzz_newer.meta.json" "$sidecar_dir/git-semver_v9.9.9_${OS_ID}_${ARCH_ID}.sha256" "$sidecar_dir/tmp_partial.tgz"
   touch -d '+5 minutes' "$sidecar_dir/zzz_newer.meta.json" "$sidecar_dir/git-semver_v9.9.9_${OS_ID}_${ARCH_ID}.sha256" "$sidecar_dir/tmp_partial.tgz"
-  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc")"
+  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc")"
   if ! echo "$out" | grep -qE '1\.2\.3|2\.0\.0-rc\.1'; then
     echo "[acceptance] FAIL: Expected valid cached binary output, got:" >&2
     echo "$out" >&2
@@ -453,29 +531,29 @@ case4c_tamper_and_corrupt_meta() {
   qa_clone_dir "$BASE_CONSUMER" "$dir"
 
   local out
-  out="$(qa_run_gradle "$dir" installSemver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
-  local psanetra_bin="$loc/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
-  local psanetra_meta="${psanetra_bin}.meta.json"
+  out="$(qa_run_gradle "$dir" installSemver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  local acme_bin="$loc/acme__custom-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}"
+  local acme_meta="${acme_bin}.meta.json"
 
-  printf '#!/usr/bin/env bash\necho TAMPERED\n' >"$psanetra_bin"
-  chmod +x "$psanetra_bin"
-  if out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.10.0 2>&1)"; then
+  printf '#!/usr/bin/env bash\necho TAMPERED\n' >"$acme_bin"
+  chmod +x "$acme_bin"
+  if out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v0.2.0 2>&1)"; then
     echo "$out"
     echo "[acceptance] FAIL: Tampered binary should NOT execute offline" >&2
     exit 1
   fi
-  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.10.0)"
+  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v0.2.0)"
   echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
 
-  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
   echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 
-  printf '{broken-json' >"$psanetra_meta"
-  if qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.10.0 >/dev/null 2>&1; then
+  printf '{broken-json' >"$acme_meta"
+  if qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v0.2.0 >/dev/null 2>&1; then
     echo "[acceptance] FAIL: Corrupt .meta.json should NOT allow execution offline" >&2
     exit 1
   fi
-  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$loc" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
   echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 }
 
@@ -498,7 +576,7 @@ EOF
   printf 'Custom user note\n' >"$loc_mig/custom-user-file.txt"
 
   local out
-  if out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc_mig" 2>&1)"; then
+  if out="$(qa_run_gradle "$dir" semver -PgitSemver.location="$loc_mig" 2>&1)"; then
     echo "$out"
     echo "[acceptance] FAIL: Legacy flat binary should not execute offline" >&2
     exit 1
@@ -506,14 +584,14 @@ EOF
   echo "$out" | grep -qi 'legacy' || { echo "$out"; exit 1; }
   [[ ! -e "$work/legacy_executed" ]] || { echo "[acceptance] FAIL: Legacy binary was executed!" >&2; exit 1; }
 
-  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc_mig")"
+  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.location="$loc_mig")"
   echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
 
-  out="$(qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$loc_mig" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  out="$(qa_run_gradle "$dir" semver -PgitSemver.location="$loc_mig" -PgitSemver.apiBaseUrl="$MOCK_URL")"
   echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
   echo "$out" | grep -qi 'ignoring legacy flat' || { echo "$out"; exit 1; }
   [[ ! -e "$work/legacy_executed" ]] || { echo "[acceptance] FAIL: Legacy binary was executed during online fallback!" >&2; exit 1; }
-  [[ -x "$loc_mig/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}" ]] || { echo "Expected migrated source-scoped binary" >&2; exit 1; }
+  [[ -x "$loc_mig/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}" ]] || { echo "Expected migrated source-scoped binary" >&2; exit 1; }
   [[ -f "$legacy_bin" ]] || { echo "Legacy binary was unexpectedly deleted" >&2; exit 1; }
   grep -q 'Keep license' "$loc_mig/LICENSE" || exit 1
   grep -q 'Keep readme' "$loc_mig/README.md" || exit 1
@@ -594,7 +672,7 @@ EOF
   }
 
   local alt_loc="$work/loc-alt"
-  out="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" qa_run_gradle "$dir" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$alt_loc")"
+  out="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" qa_run_gradle "$dir" semver -PgitSemver.repository="acme/custom-semver" -PgitSemver.location="$alt_loc")"
   echo "$out" | grep -q '44\.0\.0' || { echo "$out"; exit 1; }
 }
 
@@ -653,23 +731,23 @@ case7_configuration_cache() {
   chmod +x "$cc_bin_1" "$cc_bin_2"
 
   local out1 out2 out3 out4 out5 out6 out7
-  out1="$(qa_run_gradle "$cc_dir" printVersion semver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.version="v6.10.0")"
+  out1="$(qa_run_gradle "$cc_dir" printVersion semver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="acme/custom-semver" -PgitSemver.version="v0.2.0")"
   echo "$out1" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out1"; exit 1; }
   echo "$out1" | grep -q 'Configuration cache entry stored\.' || { echo "$out1"; exit 1; }
 
-  out2="$(qa_run_gradle "$cc_dir" printVersion semver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.version="v6.10.0")"
+  out2="$(qa_run_gradle "$cc_dir" printVersion semver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="acme/custom-semver" -PgitSemver.version="v0.2.0")"
   echo "$out2" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out2"; exit 1; }
   echo "$out2" | grep -q 'Reusing configuration cache\.' || { echo "$out2"; exit 1; }
 
-  out3="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="other-org/git-semver" -PgitSemver.version="v6.10.0")"
+  out3="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="other-org/git-semver" -PgitSemver.version="v0.2.0")"
   echo "$out3" | grep -q '^COMPUTED_VERSION=99\.0\.0$' || { echo "$out3"; exit 1; }
   echo "$out3" | grep -q 'Configuration cache entry stored\.' || { echo "$out3"; exit 1; }
 
-  out4="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.version="v1.0.0-rc.1")"
+  out4="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="acme/custom-semver" -PgitSemver.version="v1.0.0-rc.1")"
   echo "$out4" | grep -q '^COMPUTED_VERSION=2\.0\.0-rc\.1$' || { echo "$out4"; exit 1; }
   echo "$out4" | grep -q 'Configuration cache entry stored\.' || { echo "$out4"; exit 1; }
 
-  out5="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc_alt" -PgitSemver.apiBaseUrl="$MOCK_URL/alt" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.version="latest")"
+  out5="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc_alt" -PgitSemver.apiBaseUrl="$MOCK_URL/alt" -PgitSemver.repository="acme/custom-semver" -PgitSemver.version="latest")"
   echo "$out5" | grep -q '^COMPUTED_VERSION=44\.0\.0$' || { echo "$out5"; exit 1; }
   echo "$out5" | grep -q 'Configuration cache entry stored\.' || { echo "$out5"; exit 1; }
 

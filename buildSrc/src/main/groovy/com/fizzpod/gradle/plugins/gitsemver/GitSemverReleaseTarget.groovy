@@ -16,18 +16,17 @@ public class GitSemverReleaseTarget {
     '.json'
   ]
 
-  static boolean isRustRepository(String repository) {
+  static void assertSupportedRepository(String repository) {
     String normalized = tryNormalizeRepository(repository)
-    return normalized != null && normalized.equalsIgnoreCase(RUST_REPOSITORY)
-  }
-
-  static boolean isLegacyRepository(String repository) {
-    String normalized = tryNormalizeRepository(repository)
-    return normalized != null && normalized.equalsIgnoreCase(LEGACY_REPOSITORY)
+    if (normalized != null && normalized.equalsIgnoreCase(LEGACY_REPOSITORY)) {
+      throw new IllegalArgumentException(
+        "Repository '${repository}' is no longer supported. Support for legacy ${LEGACY_REPOSITORY} has been removed; migrate to '${RUST_REPOSITORY}'."
+      )
+    }
   }
 
   static boolean requiresSha256Sums(String repository) {
-    return isRustRepository(repository)
+    return true
   }
 
   private static String tryNormalizeRepository(String repository) {
@@ -131,14 +130,6 @@ public class GitSemverReleaseTarget {
       }
     }
 
-    // Pass 3: legacy <os.id>_<arch.id> fallback (e.g., PSanetra/git-semver)
-    def legacy = candidates.find { asset ->
-      String name = asset.name as String
-      name.contains(os.id) && name.contains(arch.id)
-    }
-    if (legacy != null) {
-      return [asset: legacy, targetTriple: null]
-    }
     return null
   }
 

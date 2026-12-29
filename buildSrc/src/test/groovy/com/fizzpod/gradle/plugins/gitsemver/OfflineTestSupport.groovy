@@ -19,9 +19,6 @@ import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.archivers.zip.UnixStat
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
-import org.rauschig.jarchivelib.ArchiveFormat
-import org.rauschig.jarchivelib.ArchiverFactory
-import org.rauschig.jarchivelib.CompressionType
 
 class OfflineTestSupport {
 
@@ -65,22 +62,28 @@ class OfflineTestSupport {
   }
 
   static byte[] createTgzBytes(Path workDir, Map<String, String> filesByName) {
-    Path stageDir = Files.createTempDirectory(workDir, 'tgz-stage-')
-    Path outDir = Files.createTempDirectory(workDir, 'tgz-out-')
-    filesByName.each { String relPath, String content ->
-      Path entry = stageDir.resolve(relPath)
-      if (entry.parent != null) {
-        Files.createDirectories(entry.parent)
-      }
-      Files.writeString(entry, content, StandardCharsets.UTF_8)
-      String fileName = entry.fileName.toString()
-      if (fileName == 'git-semver' || fileName == 'git-semver.exe') {
-        entry.toFile().setExecutable(true)
+    ByteArrayOutputStream baos = new ByteArrayOutputStream()
+    new GZIPOutputStream(baos).withCloseable { GZIPOutputStream gzos ->
+      new TarArchiveOutputStream(gzos).withCloseable { TarArchiveOutputStream tos ->
+        tos.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
+        filesByName.each { String relPath, String content ->
+          byte[] data = content.getBytes(StandardCharsets.UTF_8)
+          String entryName = relPath.replace('\\', '/')
+          TarArchiveEntry entry = new TarArchiveEntry(entryName)
+          entry.setSize(data.length)
+          String fileName = entryName.contains('/') ? entryName.substring(entryName.lastIndexOf('/') + 1) : entryName
+          if (fileName == 'git-semver' || fileName == 'git-semver.exe') {
+            entry.setMode(0755)
+          } else {
+            entry.setMode(0644)
+          }
+          tos.putArchiveEntry(entry)
+          tos.write(data)
+          tos.closeArchiveEntry()
+        }
       }
     }
-    def archiver = ArchiverFactory.createArchiver(ArchiveFormat.TAR, CompressionType.GZIP)
-    File archive = archiver.create('git-semver-archive', outDir.toFile(), stageDir.toFile())
-    return Files.readAllBytes(archive.toPath())
+    return baos.toByteArray()
   }
 
   static byte[] createZipBytes(Path workDir, Map<String, String> filesByName) {

@@ -331,6 +331,11 @@ ALT_BLOB = make_targz_nested("git-semver-v0.9.0-x86_64-unknown-linux-musl", "git
 FILES[f"/dl/alt/{ALT_NAME}"] = ALT_BLOB
 FILES["/dl/alt/SHA256SUMS"] = f"{sha256_hex(ALT_BLOB)}  {ALT_NAME}\n".encode("utf-8")
 
+ACME_NAME = "git-semver-v0.5.0-x86_64-unknown-linux-musl.tar.gz"
+ACME_BLOB = make_targz_nested("git-semver-v0.5.0-x86_64-unknown-linux-musl", "git-semver", rust_script("7.0.0", "7.0.0", "acme"))
+FILES[f"/dl/acme/{ACME_NAME}"] = ACME_BLOB
+FILES["/dl/acme/SHA256SUMS"] = f"{sha256_hex(ACME_BLOB)}  {ACME_NAME}\n".encode("utf-8")
+
 for os_n in ["linux", "darwin"]:
     for arch_n in ["amd64", "arm64"]:
         leg_name = f"git-semver_v6.10.0_{os_n}_{arch_n}.tgz"
@@ -445,6 +450,16 @@ class Handler(BaseHTTPRequestHandler):
                 "assets": [
                     {"name": ALT_NAME, "browser_download_url": f"{base}/dl/alt/{ALT_NAME}"},
                     {"name": "SHA256SUMS", "browser_download_url": f"{base}/dl/alt/SHA256SUMS"},
+                ],
+            })
+            return
+
+        if self.path == "/repos/acme/custom-semver/releases/latest":
+            self.send_json(200, {
+                "tag_name": "v0.5.0",
+                "assets": [
+                    {"name": ACME_NAME, "browser_download_url": f"{base}/dl/acme/{ACME_NAME}"},
+                    {"name": "SHA256SUMS", "browser_download_url": f"{base}/dl/acme/SHA256SUMS"},
                 ],
             })
             return
@@ -676,12 +691,11 @@ case4_invalid_platform() {
   fi
 }
 
-case5_isolation_and_legacy_fallback() {
+case5_isolation_and_legacy_rejection() {
   local work="$TMP_DIR/cases/case5"
   local dir="$work/consumer"
   local loc_iso="$work/loc-isolation"
   local loc_leg="$work/loc-legacy"
-  local cli_log="$work/cli.log"
   qa_clone_dir "$BASE_CONSUMER" "$dir"
 
   local psanetra_cached="$loc_iso/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
@@ -728,19 +742,34 @@ PY
   [[ -f "$psanetra_cached" ]] || { echo "Pre-existing psanetra binary was deleted!" >&2; exit 1; }
   [[ -f "$flat_legacy" ]] || { echo "Pre-existing flat legacy binary was deleted!" >&2; exit 1; }
 
-  : >"$cli_log"
-  out="$(QA_CLI_LOG="$cli_log" GIT_SEMVER_REPOSITORY="PSanetra/git-semver" qa_run_gradle "$dir" semver nextSemver -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-  echo "$out" | grep -q '6\.10\.0' || { echo "$out"; exit 1; }
-  echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
-  grep -q "LEGACY_BIN latest -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
-  grep -q "LEGACY_BIN next --stable=false -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
-  [[ -x "$loc_leg/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}" ]] || { echo "Missing legacy fallback binary" >&2; exit 1; }
+  if out="$(GIT_SEMVER_REPOSITORY="PSanetra/git-semver" qa_run_gradle "$dir" semver -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false 2>&1)"; then
+    echo "$out"
+    echo "[acceptance] FAIL: GIT_SEMVER_REPOSITORY=PSanetra/git-semver should fail fast" >&2
+    exit 1
+  fi
+  echo "$out" | grep -q 'PSanetra/git-semver' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q 'boxheed/git-semver' || { echo "$out"; exit 1; }
 
-  : >"$cli_log"
-  out="$(QA_CLI_LOG="$cli_log" qa_run_gradle "$dir" nextSemver -PgitSemver.repository="psanetra/git-semver" -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-  echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
-  out="$(QA_CLI_LOG="$cli_log" qa_run_gradle "$dir" nextSemver -PdslRepo="PSanetra/git-semver" -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-  echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
+  if out="$(qa_run_gradle "$dir" nextSemver -PgitSemver.repository="psanetra/git-semver" -PgitSemver.location="$loc_iso" -PgitSemver.apiBaseUrl="$MOCK_URL" 2>&1)"; then
+    echo "$out"
+    echo "[acceptance] FAIL: -PgitSemver.repository=psanetra/git-semver should fail fast even with psanetra__git-semver cache" >&2
+    exit 1
+  fi
+  echo "$out" | grep -q 'PSanetra/git-semver' || { echo "$out"; exit 1; }
+  [[ ! -e "$work/psanetra_cached_executed" ]] || { echo "FAIL: psanetra cached binary executed on rejection!" >&2; exit 1; }
+
+  if out="$(qa_run_gradle "$dir" nextSemver -PdslRepo="PSanetra/git-semver" -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" 2>&1)"; then
+    echo "$out"
+    echo "[acceptance] FAIL: dslRepo=PSanetra/git-semver should fail fast" >&2
+    exit 1
+  fi
+  echo "$out" | grep -q 'PSanetra/git-semver' || { echo "$out"; exit 1; }
+
+  if grep -q '/repos/PSanetra/git-semver/' "$MOCK_LOG"; then
+    echo "[acceptance] FAIL: PSanetra/git-semver must fail fast before any HTTP call" >&2
+    grep '/repos/PSanetra/git-semver/' "$MOCK_LOG" >&2
+    exit 1
+  fi
 }
 
 case6_local_rust_binary() {
@@ -813,8 +842,8 @@ case7_configuration_cache() {
   echo "$out3" | grep -q '^COMPUTED_VERSION=0\.3\.0-rc\.1$' || { echo "$out3"; exit 1; }
   echo "$out3" | grep -q 'Configuration cache entry stored\.' || { echo "$out3"; exit 1; }
 
-  out4="$(qa_run_gradle "$cc_dir" printState --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository=PSanetra/git-semver)"
-  echo "$out4" | grep -q '^COMPUTED_VERSION=6\.10\.1-SNAPSHOT$' || { echo "$out4"; exit 1; }
+  out4="$(qa_run_gradle "$cc_dir" printState --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository=acme/custom-semver)"
+  echo "$out4" | grep -q '^COMPUTED_VERSION=7\.0\.0$' || { echo "$out4"; exit 1; }
   echo "$out4" | grep -q 'Configuration cache entry stored\.' || { echo "$out4"; exit 1; }
 
   out5="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" qa_run_gradle "$cc_dir" printState --configuration-cache -PgitSemver.location="$cc_loc_2")"
@@ -851,7 +880,7 @@ qa_batch_submit "case4-v-no-bin"              case4_assert_install_fails "v-no-b
 qa_batch_submit "case4-v-abs-zip"             case4_assert_install_fails "v-abs-zip"        "windows" "amd64" "absolute|escape|traversal|path"
 qa_batch_submit "case4-bad-os"                case4_invalid_platform "solaris" "solaris" "amd64"
 qa_batch_submit "case4-bad-arch"              case4_invalid_platform "sparc64" "linux"   "sparc64"
-qa_batch_submit "case5-isolation-and-legacy"  case5_isolation_and_legacy_fallback
+qa_batch_submit "case5-isolation-and-rejection" case5_isolation_and_legacy_rejection
 qa_batch_submit "case6-local-rust-binary"     case6_local_rust_binary
 qa_batch_submit "case7-configuration-cache"   case7_configuration_cache
 qa_batch_wait
