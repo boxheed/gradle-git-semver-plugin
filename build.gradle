@@ -16,11 +16,34 @@ buildscript {
 }
 
 apply plugin: 'com.fizzpod.git-semver'
-gitSemver {
-  stable = false
-}
 apply plugin: 'com.fizzpod.pater-build'
 apply from: './buildSrc/build.gradle'
+
+def gitRefExists = { String ref ->
+  if (!ref) {
+    return false
+  }
+  providers.exec {
+    commandLine 'git', 'rev-parse', '--verify', '--quiet', ref
+    ignoreExitValue = true
+  }.result.get().exitValue == 0
+}
+
+def spotlessExt = extensions.findByName('spotless')
+if (spotlessExt != null) {
+  String resolvedRatchet = spotlessExt.ratchetFrom
+  if (project.hasProperty('spotlessRatchet') && project.property('spotlessRatchet').toString().equalsIgnoreCase('false')) {
+    resolvedRatchet = null
+  } else if (project.hasProperty('spotlessRatchetFrom')) {
+    def override = project.property('spotlessRatchetFrom')?.toString()?.trim()
+    resolvedRatchet = override ? override : null
+  } else if (resolvedRatchet && !gitRefExists(resolvedRatchet)) {
+    resolvedRatchet = ['host/develop', 'develop'].find { gitRefExists(it) }
+  }
+  if (resolvedRatchet != spotlessExt.ratchetFrom) {
+    spotlessExt.ratchetFrom = resolvedRatchet
+  }
+}
 
 sourceSets {
   main {
@@ -46,10 +69,6 @@ sourceSets {
       srcDir 'buildSrc/src/test/groovy'
     }
   }
-}
-
-gitSemver {
-  stable = false
 }
 
 dependencies {

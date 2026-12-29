@@ -19,10 +19,15 @@ public class OS {
 
         static Family findByName(String name) {
             def trimmedName = name?.trim()
-            def res = values().find { 
+            if (!trimmedName) {
+                return null
+            }
+            if (trimmedName.equalsIgnoreCase('macos')) {
+                return MAC
+            }
+            return values().find {
                 it.toString().equalsIgnoreCase(trimmedName) || it.id.equalsIgnoreCase(trimmedName)
             }
-            return res
         }
 
         static Family resolve() {
@@ -49,7 +54,16 @@ public class OS {
 
         static Arch findByName(String name) {
             def trimmedName = name?.trim()
-            return values().find { 
+            if (!trimmedName) {
+                return null
+            }
+            if (trimmedName.equalsIgnoreCase('x86_64')) {
+                return AMD64
+            }
+            if (trimmedName.equalsIgnoreCase('aarch64')) {
+                return ARM64
+            }
+            return values().find {
                 it.toString().equalsIgnoreCase(trimmedName) || it.id.equalsIgnoreCase(trimmedName)
             }
         }

@@ -1,63 +1,39 @@
-# Instructions for AI Coding Agents (Jules)
+# Project Agent Guide
 
-Welcome to this project. This document outlines the project conventions, branching strategy, and verification steps that all autonomous agents (such as Google Jules) must follow.
+`gradle-git-semver-plugin` (`com.fizzpod.git-semver`) is a Groovy Gradle plugin (Gradle 9.9.4 wrapper, Java 17+) that integrates `PSanetra/git-semver` for Git-tag-based semantic versioning; its primary entrypoint is `com.fizzpod.gradle.plugins.gitsemver.GitSemverPlugin` under `buildSrc/src/main/groovy/`.
 
----
+## Architecture & Context
 
-## 1. Branching Strategy & Target Branch
+- **Architecture Decision Records:** `docs/adrs/`
+- **Project Knowledge Base (read-only during `/factory-build`):** `docs/wiki/index.md`
+- **Work Orders:** `docs/work-orders/`
+- **Source & Test Layout:** Plugin sources live in `buildSrc/src/main/groovy/` and Spock tests in `buildSrc/src/test/groovy/` (wired into root `sourceSets` in `build.gradle`) so the plugin can self-apply to its own build. Dependencies and constraints are managed in `buildSrc/build.gradle`.
+- **OSV Remediation Playbook:** `.agents/skills/osv-remediation/SKILL.md`
 
-> [!IMPORTANT]
-> **All Pull Requests MUST target the branch specified in the task / issue description (defaulting to `develop` if unspecified).**
-> Never open Pull Requests against `master`.
+## Commands
 
-- **Target / Base Branch:** Follow the branch specified in the issue/task (e.g. `- **Target Branch:** <branch>`). Defaults to `develop`.
-- **Branch-Specific Remediations:** When remediating a vulnerability on a branch (such as a Dependabot PR branch `dependabot/...` or feature branch), checkout that branch, apply the fix, and submit the Pull Request targeting that specific branch.
-- **Master Branch:** Reserved exclusively for releases and automated versioning. Never target `master`.
+- **Start / run the application** (required by `/factory-qa`; library/Gradle plugin with no standalone server — verifies build, Spotless formatting, Spock tests, JaCoCo, and `validatePlugins`):
 
----
+  ```bash
+  ./gradlew check
+  ```
+- **Deterministic verification sensor** (must be executable, non-interactive, and exit `0` on pass):
 
-## 2. Dependency & Vulnerability Remediation
+  ```bash
+  ./scripts/verify.sh
+  ```
+- **Black-box acceptance tests** (executed by `/factory-qa`; runs scripts and independent cases in parallel through a bounded `--no-daemon` + folder-isolated slot pool, configurable via `QA_MAX_JOBS`; new acceptance scripts should source `tests/acceptance/lib/common.sh` to reuse the shared slot pool, pre-published read-only Maven repo, `qa_clone_dir`, and `qa_batch_*` helpers):
 
-When remediating vulnerabilities detected by OSV Scanner or security issues, apply a two-tier strategy:
+  ```bash
+  ./scripts/run-acceptance.sh
+  ```
 
-1. **Primary Strategy (Target: `build.gradle`):**
-   - **Direct Dependencies:** If the affected package is directly declared in `dependencies { ... }` or `buildscript { dependencies { ... } }`, upgrade its version number in place.
-   - **Transitive Dependencies:** Enforce fixed versions using Gradle dependency constraints within the project-level `dependencies { constraints { ... } }` block at the bottom of [`build.gradle`](build.gradle):
+## Boundaries & Conventions
 
-     ```groovy
-     dependencies {
-         constraints {
-             implementation('<group>:<artifact>') {
-                 because '<reason / CVE / GHSA-id>'
-                 version {
-                     require '<fixed-version>'
-                 }
-             }
-         }
-     }
-     ```
-   - **Never** add `implementation` or `constraints` inside `buildscript { ... }` (which only supports `classpath`).
-2. **Fallback Strategy (Target: `osv-scanner.toml`):**
-   - ONLY if no upstream fixed version exists in the advisory, or if bumping introduces breaking changes that cannot be resolved:
-   - Add an entry to `osv-scanner.toml` under `[[IgnoredVulns]]` with `id`, `effectiveUntil` (YYYY-MM-DD), and `reason`.
-3. **Commit Formatting:**
-   - Follow Conventional Commits: `fix(deps): remediate <VULNERABILITY_ID>`
+- **Branching:** Pull Requests target the branch specified in the task or Work Order (defaulting to `develop`). Never target `main` or `master`, which are reserved for automated releases and versioning.
+- **Dependency & OSV Remediation:** Prefer upgrading direct dependencies or adding `dependencies { constraints { ... } }` in `buildSrc/build.gradle` (never place `implementation` or `constraints` inside `buildscript { ... }`). Use `osv-scanner.toml` `[[IgnoredVulns]]` only as a temporary fallback when no compatible upstream fix exists (see `.agents/skills/osv-remediation/SKILL.md`).
+- **Code Style & Spotless:** Follow `.editorconfig` (UTF-8, LF, final newline, 2-space indent for Groovy/Gradle, 4-space for Java) and run `./gradlew spotlessApply` before verification. `build.gradle` auto-falls back Spotless `ratchetFrom` from `origin/develop` to `host/develop` (or `develop`) when `origin/develop` is absent, and supports `-PspotlessRatchet=false` or `-PspotlessRatchetFrom=<ref>` overrides.
+- Keep modified source files focused and under **500 lines**.
+- Use Conventional Commits (`<type>(<scope>): <imperative summary>`) with a concise bullet body explaining *why* and `Refs: WO-XXX` when working on a Work Order.
+- During `/factory-build`, never edit protected paths (`AGENTS.md`, `docs/work-orders/`, `docs/adrs/`, `scripts/`, `tests/acceptance/`, `.github/`, `docs/wiki/`, `.githooks/`, `.agents/`, `.devcontainer/`, `metrics/`, `.gitattributes`, `.gitmodules`).
 
----
-
-## 3. Verification & Build Commands
-
-Before submitting a Pull Request, verify the changes locally:
-
-```bash
-# 1. Update/check OSV vulnerability lock and scanner
-./gradlew osvInstall osvLockAndScan
-
-# 2. Apply code style formatting
-./gradlew spotlessApply
-
-# 3. Run full build and verification tasks
-./gradlew build
-```
-
-All verification commands require Java 17.
