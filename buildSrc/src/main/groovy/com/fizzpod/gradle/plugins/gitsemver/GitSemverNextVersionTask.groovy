@@ -58,9 +58,6 @@ public abstract class GitSemverNextVersionTask extends DefaultTask {
   abstract Property<Long> getTtl()
 
   @Input
-  abstract Property<Boolean> getStable()
-
-  @Input
   @OptionalTask
   abstract Property<String> getDefaultVersion()
 
@@ -101,7 +98,6 @@ public abstract class GitSemverNextVersionTask extends DefaultTask {
     context.os = getOs().getOrNull()
     context.arch = getArch().getOrNull()
     context.ttl = getTtl().get()
-    context.stable = getStable().get()
     context.defaultVersion = getDefaultVersion().getOrElse(GitSemverPluginExtension.DEFAULT_VERSION)
     context.binaryOverride = getBinary().getOrNull()?.asFile
     context.apiBaseUrl = getApiBaseUrl().getOrNull()
@@ -121,13 +117,13 @@ public abstract class GitSemverNextVersionTask extends DefaultTask {
     if (context == null) {
       throw new RuntimeException('Unable to run git-semver: missing execution context')
     }
+    GitSemverReleaseTarget.assertSupportedRepository(context.repository as String)
     def repoStatus = GitRepoStatus.inspect(execOperations, context.projectDir)
     if (repoStatus != GitRepoStatus.State.VALID) {
       Loggy.warn(repoStatus.warningMessage(context.projectDir))
       String fallback = context.defaultVersion ?: GitSemverPluginExtension.DEFAULT_VERSION
       return new GitSemverJsonParser.NextResult(null, fallback, null)
     }
-    boolean legacy = GitSemverReleaseTarget.isLegacyRepository(context.repository as String)
     context.mode = 'next'
     def resolved = Optional.ofNullable(context)
       .map { x -> GitSemverInstallTask.location(x) }
@@ -144,9 +140,6 @@ public abstract class GitSemverNextVersionTask extends DefaultTask {
       )
     }
     String stdout = (executed.sout ?: '').toString()
-    if (legacy) {
-      return new GitSemverJsonParser.NextResult(null, stdout.trim(), null)
-    }
     try {
       return GitSemverJsonParser.parseNext(stdout)
     } catch (IllegalArgumentException e) {
@@ -159,15 +152,9 @@ public abstract class GitSemverNextVersionTask extends DefaultTask {
     def commandParts = []
     commandParts.add(x.binary.getAbsolutePath())
     commandParts.add('next')
-    if (GitSemverReleaseTarget.isLegacyRepository(x.repository as String)) {
-      commandParts.add('--stable=' + x.stable)
-      commandParts.add('-w')
-      commandParts.add(x.projectDir.getAbsolutePath())
-    } else {
-      commandParts.add('--repo')
-      commandParts.add(x.projectDir.getAbsolutePath())
-      commandParts.add('--json')
-    }
+    commandParts.add('--repo')
+    commandParts.add(x.projectDir.getAbsolutePath())
+    commandParts.add('--json')
     x.commandParts = commandParts
     return x
   })

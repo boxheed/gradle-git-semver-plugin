@@ -71,6 +71,9 @@ public abstract class GitSemverInstallAllTask extends DefaultTask {
 
   @TaskAction
   def runTask() {
+    def repository = getRepository().get()
+    GitSemverReleaseTarget.assertSupportedRepository(repository)
+
     File projectDirFile = getProjectDir().get().asFile
     File binaryOverride = getBinary().getOrNull()?.asFile
     if (binaryOverride != null) {
@@ -80,7 +83,6 @@ public abstract class GitSemverInstallAllTask extends DefaultTask {
     }
 
     def semverDir = getSemverDir().get()
-    def repository = getRepository().get()
     def version = getToolVersion().get()
     def ttl = getTtl().get()
     def apiBaseUrl = getApiBaseUrl().getOrNull()

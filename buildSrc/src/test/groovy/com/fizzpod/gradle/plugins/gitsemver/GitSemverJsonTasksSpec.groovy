@@ -23,7 +23,7 @@ class GitSemverJsonTasksSpec extends Specification {
     return project
   }
 
-  def "nextSemver populates @Internal properties for Rust null bump, legacy mode, and non-valid repo"() {
+  def "nextSemver populates @Internal properties for Rust null bump and non-valid repo"() {
     given:
     File root = workDir.resolve('next-null-bump').toFile()
     OfflineTestSupport.initGitRepo(root)
@@ -41,22 +41,6 @@ class GitSemverJsonTasksSpec extends Specification {
     rustTask.currentVersion.get() == '1.2.3'
     rustTask.nextVersion.get() == '1.2.3'
     !rustTask.bump.isPresent()
-
-    when: 'explicit legacy PSanetra/git-semver leaves currentVersion and bump unset'
-    OfflineTestSupport.installStubBinary(root, [
-      repository: 'PSanetra/git-semver',
-      nextStableOutput: '2.0.0'
-    ])
-    Project legacyProject = createProject(root) { ext ->
-      ext.repository.set('PSanetra/git-semver')
-    }
-    def legacyTask = legacyProject.getTasksByName(GitSemverNextVersionTask.NAME, false).iterator().next()
-    legacyTask.runTask()
-
-    then:
-    legacyTask.nextVersion.get() == '2.0.0'
-    !legacyTask.currentVersion.isPresent()
-    !legacyTask.bump.isPresent()
 
     when: 'non-valid git repo sets nextVersion to defaultVersion and leaves currentVersion/bump unset'
     File nonGit = workDir.resolve('next-non-git').toFile()
@@ -181,47 +165,6 @@ class GitSemverJsonTasksSpec extends Specification {
     'no bump'        | '1.2.3'     | null    | 'v'           | false | null        | 'bump'
     'duplicate tag'  | '1.3.0'     | 'minor' | 'v'           | false | 'v1.3.0'    | 'already exists'
     'invalid prefix' | '1.3.0'     | 'minor' | 'bad..prefix/'| false | null        | 'invalid tag'
-  }
-
-  def "tagSemver in explicit PSanetra/git-semver mode creates lightweight tag and enforces clean tree"() {
-    given:
-    File root = workDir.resolve('tag-legacy').toFile()
-    OfflineTestSupport.initGitRepo(root)
-    OfflineTestSupport.installStubBinary(root, [
-      repository: 'PSanetra/git-semver',
-      nextStableOutput: '1.5.0'
-    ])
-    Project project = createProject(root) { ext ->
-      ext.repository.set('PSanetra/git-semver')
-      ext.prefix.set('v')
-    }
-    def task = project.getTasksByName(GitSemverTagTask.NAME, false).iterator().next()
-
-    when:
-    task.runTask()
-
-    then:
-    task.createdTag.get() == 'v1.5.0'
-    task.taggedVersion.get() == '1.5.0'
-    task.tagKind.get() == 'lightweight'
-    task.dryRun.get() == false
-    OfflineTestSupport.runProcess(root, ['git', 'cat-file', '-t', 'v1.5.0']).sout.trim() == 'commit'
-
-    when: 'dirty working tree fails without creating another tag'
-    new File(root, 'dirty.txt').text = 'dirty'
-    task.runTask()
-
-    then:
-    RuntimeException dirtyEx = thrown()
-    dirtyEx.message.startsWith('Unable to tag repository')
-
-    when: 'duplicate tag fails'
-    new File(root, 'dirty.txt').delete()
-    task.runTask()
-
-    then:
-    RuntimeException dupEx = thrown()
-    dupEx.message.startsWith('Unable to tag repository')
   }
 
   @Unroll

@@ -103,6 +103,7 @@ public class GitHubClient {
     Long cacheTtlMs = null
   ) {
     String normalizedRepo = normalizeRepository(repo)
+    GitSemverReleaseTarget.assertSupportedRepository(normalizedRepo)
     def params = [
       arch: arch,
       os: os,
@@ -165,6 +166,7 @@ public class GitHubClient {
     Long cacheTtlMs = null
   ) {
     String normalizedRepo = normalizeRepository(repo)
+    GitSemverReleaseTarget.assertSupportedRepository(normalizedRepo)
     String effectiveBaseUrl = resolveBaseUrl(overrideApiBaseUrl)
     long effectiveTtl = cacheTtlMs != null ? cacheTtlMs.longValue() : releaseCacheTtlMs
     String cacheKey = "${effectiveBaseUrl}|${normalizedRepo}|${version}"

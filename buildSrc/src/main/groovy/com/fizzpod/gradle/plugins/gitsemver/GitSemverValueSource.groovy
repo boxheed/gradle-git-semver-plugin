@@ -19,7 +19,6 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
     Property<String> getArch()
     Property<String> getOs()
     Property<Long> getTtl()
-    Property<Boolean> getStable()
     Property<String> getSnapshotSuffix()
     Property<String> getDefaultVersion()
     Property<File> getBinary()
@@ -32,6 +31,8 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
   @Override
   public String obtain() {
     def params = getParameters()
+    def repo = params.getRepository().getOrNull()
+    GitSemverReleaseTarget.assertSupportedRepository(repo)
     def defaultVersion = params.getDefaultVersion().getOrElse(GitSemverPluginExtension.DEFAULT_VERSION)
     def projectDirProv = params.getProjectDir()
     if (!projectDirProv.isPresent()) {
@@ -51,7 +52,6 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
       binary = GitSemverCache.validateOverrideBinary(projectDir, params.getBinary().get())
     } else {
       def location = GitSemverCache.resolveLocation(projectDir, semverDirName)
-      def repo = params.getRepository().getOrNull()
       def toolVersion = params.getToolVersion().getOrNull()
       def arch = OS.getArch(params.getArch().getOrNull())
       def os = OS.getOs(params.getOs().getOrNull())
@@ -72,40 +72,21 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
     context.binaryOverride = params.getBinary().getOrNull()
     context.projectDir = projectDir
     context.semverDir = semverDirName
-    context.repository = params.getRepository().getOrNull()
+    context.repository = repo
     context.version = params.getToolVersion().getOrNull()
     context.os = params.getOs().getOrNull()
     context.arch = params.getArch().getOrNull()
     context.ttl = ttl
-    context.stable = params.getStable().getOrElse(true)
     context.apiBaseUrl = params.getApiBaseUrl().getOrNull()
 
-    boolean legacy = GitSemverReleaseTarget.isLegacyRepository(context.repository as String)
     String suffix = params.getSnapshotSuffix().getOrElse('-SNAPSHOT')
-    if (!legacy) {
-      GitSemverJsonParser.NextResult nextResult = runGitSemverNextStructured(getExecOperations(), context)
-      if (nextResult == null) {
-        return '0.0.0-LATEST-FAILED'
-      }
-      boolean hasChanges = checkGitStatus(projectDir)
-      boolean snapshot = hasChanges || (nextResult.bump != null) || !nextResult.next.equals(nextResult.current)
-      return snapshot ? nextResult.next + suffix : nextResult.next
-    }
-
-    // Legacy PSanetra/git-semver two-call flow
-    def currentVersion = runGitSemver(getExecOperations(), context, 'latest')
-    if (currentVersion == null) {
+    GitSemverJsonParser.NextResult nextResult = runGitSemverNextStructured(getExecOperations(), context)
+    if (nextResult == null) {
       return '0.0.0-LATEST-FAILED'
     }
-
-    def nextVersion = runGitSemver(getExecOperations(), context, 'next')
-    if (nextVersion == null) {
-      nextVersion = currentVersion // Fallback
-    }
-
-    def hasChanges = checkGitStatus(projectDir)
-    boolean snapshot = hasChanges || !nextVersion.equals(currentVersion)
-    return snapshot ? nextVersion + suffix : nextVersion
+    boolean hasChanges = checkGitStatus(projectDir)
+    boolean snapshot = hasChanges || (nextResult.bump != null) || !nextResult.next.equals(nextResult.current)
+    return snapshot ? nextResult.next + suffix : nextResult.next
   }
 
   private File install(File location, Params params, long ttl) {
@@ -133,19 +114,6 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
       return GitSemverNextVersionTask.runStructured(execOperations, context)
     } catch (Exception e) {
       Loggy.error('{}', e.message ?: 'Unable to run git-semver')
-      return null
-    }
-  }
-
-  private String runGitSemver(ExecOperations execOperations, Map context, String mode) {
-    context.mode = mode
-    try {
-      if (mode == 'latest' || mode == 'current') {
-        return GitSemverCurrentVersionTask.run(execOperations, context)
-      } else {
-        return GitSemverNextVersionTask.run(execOperations, context)
-      }
-    } catch (Exception e) {
       return null
     }
   }

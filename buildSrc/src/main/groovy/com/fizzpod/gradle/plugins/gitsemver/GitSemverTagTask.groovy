@@ -61,9 +61,6 @@ public abstract class GitSemverTagTask extends DefaultTask {
   abstract Property<Long> getTtl()
 
   @Input
-  abstract Property<Boolean> getStable()
-
-  @Input
   abstract Property<String> getPrefix()
 
   @InputFile
@@ -103,7 +100,6 @@ public abstract class GitSemverTagTask extends DefaultTask {
     context.os = getOs().getOrNull()
     context.arch = getArch().getOrNull()
     context.ttl = getTtl().get()
-    context.stable = getStable().get()
     context.prefix = getPrefix().get()
     context.binaryOverride = getBinary().getOrNull()?.asFile
     context.apiBaseUrl = getApiBaseUrl().getOrNull()
@@ -120,19 +116,13 @@ public abstract class GitSemverTagTask extends DefaultTask {
     if (context == null) {
       throw new RuntimeException('Unable to tag repository: missing execution context')
     }
-    if (GitSemverReleaseTarget.isLegacyRepository(context.repository as String)) {
-      return runLegacy(execOperations, context)
-    }
-    return runRust(execOperations, context)
-  }
-
-  private static Map runRust(ExecOperations execOperations, Map context) {
+    GitSemverReleaseTarget.assertSupportedRepository(context.repository as String)
     context.mode = 'tag'
     def resolved = Optional.ofNullable(context)
       .map { x -> GitSemverInstallTask.location(x) }
       .map { x -> GitSemverInstallTask.ttl(x) }
       .map { x -> GitSemverInstallTask.install(x) }
-      .map { x -> GitSemverTagTask.rustCommand(x) }
+      .map { x -> GitSemverTagTask.command(x) }
       .orElseThrow { -> new RuntimeException('Unable to tag repository: unable to resolve git-semver binary') }
     def executed = Command.execute(execOperations, resolved)
     if (executed.exit != 0) {
@@ -159,46 +149,7 @@ public abstract class GitSemverTagTask extends DefaultTask {
     }
   }
 
-  private static Map runLegacy(ExecOperations execOperations, Map context) {
-    def clean = isClean(execOperations, context)
-    if (clean == null) {
-      throw new RuntimeException('Unable to tag repository: working tree is not clean')
-    }
-    String nextVer = GitSemverNextVersionTask.run(execOperations, [:] + clean)
-    String prefix = clean.prefix != null ? clean.prefix.toString() : ''
-    String tagName = prefix + nextVer
-    clean.version = tagName
-    def executed = Command.execute(execOperations, command(clean))
-    if (executed.exit != 0) {
-      String errDetail = (executed.serr ?: '').toString().trim()
-      Loggy.error('Failed to tag repository (exit {}): {}', executed.exit, errDetail)
-      throw new RuntimeException(
-        errDetail ? "Unable to tag repository: ${errDetail}" : "Unable to tag repository (exit ${executed.exit})"
-      )
-    }
-    return executed + [
-      version: tagName,
-      createdTag: tagName,
-      taggedVersion: nextVer,
-      tagKind: 'lightweight',
-      dryRun: false
-    ]
-  }
-
-  private static Map isClean(ExecOperations execOperations, Map x) {
-    x.clean = false
-    def result = Command.runInDir(execOperations, ['git', 'status', '--porcelain=v1'], x.projectDir)
-    x.status = [exit: result.exit, sout: result.sout, serr: result.serr]
-    if (result.exit == 0 && result.sout.trim() == '') {
-      Loggy.debug('Local repository is clean; nothing to commit')
-      x.clean = true
-    } else {
-      Loggy.error('Repository is not clean: \n{}\n{}', x.status.sout, x.status.serr)
-    }
-    return x.clean ? x : null
-  }
-
-  static def rustCommand = Loggy.wrap({ x ->
+  static def command = Loggy.wrap({ x ->
     def commandParts = []
     commandParts.add(x.binary.getAbsolutePath())
     commandParts.add('tag')
@@ -207,17 +158,6 @@ public abstract class GitSemverTagTask extends DefaultTask {
     commandParts.add('--prefix')
     commandParts.add(x.prefix != null ? x.prefix.toString() : '')
     commandParts.add('--json')
-    x.commandParts = commandParts
-    return x
-  })
-
-  static def command = Loggy.wrap({ x ->
-    def commandParts = []
-    commandParts.add('git')
-    commandParts.add('-C')
-    commandParts.add(x.projectDir.getAbsolutePath())
-    commandParts.add('tag')
-    commandParts.add(x.version)
     x.commandParts = commandParts
     return x
   })

@@ -135,76 +135,36 @@ exit 2
     return sb.toString()
   }
 
-  static String legacyStubScript(Map cfg = [:]) {
-    File argsLog = cfg.get('argsLog') as File
-    String latestOutput = cfg.get('latestOutput', '1.2.3')
-    int latestExit = (cfg.get('latestExit', 0) as Number).intValue()
-    String latestErr = cfg.get('latestErr', '')
-    String nextStableOutput = cfg.get('nextStableOutput', '1.2.3')
-    String nextUnstableOutput = cfg.get('nextUnstableOutput', '1.3.0-alpha.1')
-    int nextExit = (cfg.get('nextExit', 0) as Number).intValue()
-    String nextErr = cfg.get('nextErr', '')
-
-    String logLine = argsLog ? "printf '%s\\n' \"\$*\" >> '${shellQuote(argsLog.absolutePath)}'\n" : ''
-    return """#!/bin/sh
-${logLine}cmd="\$1"
-if [ "\$cmd" = "latest" ] && [ "\$2" = "-w" ] && [ -n "\$3" ] && [ \$# -eq 3 ]; then
-  ${latestErr ? "printf '%s\\n' '${shellQuote(latestErr)}' >&2" : ''}
-  ${latestExit == 0 ? "printf '%s' '${shellQuote(latestOutput)}'" : ''}
-  exit ${latestExit}
-elif [ "\$cmd" = "next" ] && [ "\$3" = "-w" ] && [ -n "\$4" ] && [ \$# -eq 4 ]; then
-  ${nextErr ? "printf '%s\\n' '${shellQuote(nextErr)}' >&2" : ''}
-  if [ ${nextExit} -ne 0 ]; then exit ${nextExit}; fi
-  if [ "\$2" = "--stable=false" ]; then
-    printf '%s' '${shellQuote(nextUnstableOutput)}'
-  elif [ "\$2" = "--stable=true" ]; then
-    printf '%s' '${shellQuote(nextStableOutput)}'
-  else
-    printf 'unexpected legacy flag: %s\\n' "\$2" >&2
-    exit 2
-  fi
-  exit 0
-fi
-printf 'unexpected legacy command: %s\\n' "\$*" >&2
-exit 2
-"""
-  }
-
   static File createExecutableStub(File targetFile, Map cfg = [:]) {
-    String cliMode = (cfg.get('cliMode', 'rust') as String)
     if (targetFile.parentFile != null) {
       targetFile.parentFile.mkdirs()
     }
-    targetFile.text = (cliMode == 'legacy') ? legacyStubScript(cfg) : rustStubScript(cfg)
+    targetFile.text = rustStubScript(cfg)
     targetFile.setExecutable(true)
     return targetFile
   }
 
   static File installStubBinary(File projectDir, Map cfg = [:]) {
     String repository = cfg.get('repository', GitSemverPluginExtension.DEFAULT_REPOSITORY)
-    boolean legacy = GitSemverReleaseTarget.isLegacyRepository(repository)
-    String toolVersion = cfg.get('toolVersion', legacy ? 'v6.10.0' : 'v0.2.0')
+    String toolVersion = cfg.get('toolVersion', 'v0.2.0')
     String semverDir = cfg.get('semverDir', GitSemverInstallation.GITSEMVER_INSTALL_DIR)
     OS.Family os = cfg.get('os') ? OS.getOs(cfg.get('os') as String) : OS.getOs('current')
     OS.Arch arch = cfg.get('arch') ? OS.getArch(cfg.get('arch') as String) : OS.getArch('current')
-    Map stubCfg = new LinkedHashMap(cfg)
-    stubCfg.putIfAbsent('cliMode', legacy ? 'legacy' : 'rust')
 
     String canonicalRepo = GitHubClient.normalizeRepository(repository)
     String sourceKey = GitSemverCache.toSourceKey(canonicalRepo)
     File location = new File(projectDir, semverDir)
     File binFile = GitSemverCache.binaryFile(location, canonicalRepo, toolVersion, os, arch)
-    createExecutableStub(binFile, stubCfg)
+    createExecutableStub(binFile, cfg)
 
     String binarySha = GitSemverCache.sha256Hex(binFile)
-    String defaultAsset = legacy
-      ? "git-semver_${toolVersion}_${os.id}_${arch.id}.tgz"
-      : "git-semver-${toolVersion}-${OfflineTestSupport.rustTargetFor(os, arch)}${os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'}"
+    String target = OfflineTestSupport.rustTargetFor(os, arch)
+    String defaultAsset = "git-semver-${toolVersion}-${target}${os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'}"
     String assetName = cfg.get('assetName', defaultAsset) as String
     String assetDigest = cfg.get('assetDigest') as String
     String downloadUrl = cfg.get('downloadUrl', "http://127.0.0.1/downloads/${assetName}") as String
-    String targetTriple = cfg.get('targetTriple', legacy ? null : OfflineTestSupport.rustTargetFor(os, arch)) as String
-    String checksumSource = cfg.get('checksumSource', legacy ? 'none' : 'SHA256SUMS') as String
+    String targetTriple = cfg.get('targetTriple', target) as String
+    String checksumSource = cfg.get('checksumSource', 'SHA256SUMS') as String
     Map<String, Object> metadata = GitSemverCache.buildMetadata(
       canonicalRepo, sourceKey, toolVersion, os, arch, binFile.name, binarySha,
       assetDigest, assetName, downloadUrl, System.currentTimeMillis(), targetTriple, checksumSource
@@ -218,12 +178,10 @@ exit 2
     String semverDir = cfg.get('semverDir', GitSemverInstallation.GITSEMVER_INSTALL_DIR)
     OS.Family os = cfg.get('os') ? OS.getOs(cfg.get('os') as String) : OS.getOs('current')
     OS.Arch arch = cfg.get('arch') ? OS.getArch(cfg.get('arch') as String) : OS.getArch('current')
-    Map stubCfg = new LinkedHashMap(cfg)
-    stubCfg.putIfAbsent('cliMode', 'legacy')
     File binDir = new File(projectDir, semverDir)
     binDir.mkdirs()
     File binFile = new File(binDir, GitSemverInstallation.getBinaryName(toolVersion, os, arch))
-    return createExecutableStub(binFile, stubCfg)
+    return createExecutableStub(binFile, cfg)
   }
 
   private static String shellQuote(String value) {

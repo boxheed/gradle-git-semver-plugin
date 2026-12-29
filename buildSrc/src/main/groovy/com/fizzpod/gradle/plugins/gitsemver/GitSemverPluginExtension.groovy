@@ -25,6 +25,7 @@ public abstract class GitSemverPluginExtension {
   abstract Property<String> getPrefix()
   abstract Property<String> getOs()
   abstract Property<String> getArch()
+  @Deprecated
   abstract Property<String> getFlags()
   abstract Property<File> getBinary()
   abstract Property<String> getApiBaseUrl()
@@ -32,11 +33,13 @@ public abstract class GitSemverPluginExtension {
   abstract Property<String> getSnapshotSuffix()
   abstract Property<String> getDefaultVersion()
   abstract Property<Long> getTtl()
+  @Deprecated
   abstract Property<Boolean> getStable()
 
   // New provider
   abstract Property<String> getComputedVersion()
 
+  @Deprecated
   def resolve = new GitSemverVersionResolver()
 
   @Inject
@@ -76,7 +79,6 @@ public abstract class GitSemverPluginExtension {
       spec.parameters.arch.set(getArch())
       spec.parameters.os.set(getOs())
       spec.parameters.ttl.set(getTtl())
-      spec.parameters.stable.set(getStable())
       spec.parameters.snapshotSuffix.set(getSnapshotSuffix())
       spec.parameters.defaultVersion.set(getDefaultVersion())
       spec.parameters.binary.set(resolveRelativeFile(getBinary(), projectDirFile))
@@ -139,6 +141,7 @@ public abstract class GitSemverPluginExtension {
     def currentVersion = null
 
     public String toString() {
+      Loggy.warn("DEPRECATION WARNING: 'gitSemver.resolve' is deprecated; use 'gitSemver.computedVersion' instead.")
       return GitSemverPluginExtension.this.getComputedVersion().get()
     }
   }

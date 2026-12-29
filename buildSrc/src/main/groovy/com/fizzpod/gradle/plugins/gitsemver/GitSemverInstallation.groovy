@@ -22,6 +22,7 @@ public class GitSemverInstallation {
     boolean forceRefresh = false
   ) {
     String canonicalRepo = GitHubClient.normalizeRepository(repo)
+    GitSemverReleaseTarget.assertSupportedRepository(canonicalRepo)
     String sourceKey = GitSemverCache.toSourceKey(canonicalRepo)
     OS.Family resolvedOs = OS.getOs(os)
     OS.Arch resolvedArch = OS.getArch(arch)
@@ -106,7 +107,7 @@ public class GitSemverInstallation {
     String targetTriple = null,
     String sha256SumsUrl = null,
     String sha256SumsDigest = null,
-    boolean requireSha256Sums = false
+    boolean requireSha256Sums = true
   ) {
     if (requireSha256Sums && (sha256SumsUrl == null || sha256SumsUrl.trim().isEmpty())) {
       throw new IOException(
@@ -244,10 +245,6 @@ public class GitSemverInstallation {
     return name
   }
 
-  static File binary(File location, String version, OS.Family os, OS.Arch arch) {
-    return new File(location, GitSemverInstallation.getBinaryName(version, os, arch))
-  }
-
   static String getBinaryName(String version, OS.Family os, OS.Arch arch) {
     String osId = os.id
     String archId = arch.id
@@ -263,6 +260,7 @@ public class GitSemverInstallation {
     OS.Family os,
     long ttl
   ) {
+    GitSemverReleaseTarget.assertSupportedRepository(repository)
     if (ttl <= 0L || location == null || os == null || arch == null) {
       return null
     }
@@ -316,18 +314,6 @@ public class GitSemverInstallation {
     return newest
   }
 
-  static File resolveTtl(File location, String repository, String version, OS.Arch arch, OS.Family os, long ttl) {
-    return resolveCachedBinary(location, repository, version, arch, os, ttl)
-  }
-
-  static File resolveTtl(File location, OS.Arch arch, OS.Family os, long ttl) {
-    return resolveCachedBinary(location, GitSemverPluginExtension.DEFAULT_REPOSITORY, 'latest', arch, os, ttl)
-  }
-
-  static def artifact = Loggy.wrap({ x ->
-    x + GitSemverInstallation.resolveArtifact(x.params.repo, x.arch, x.os, x.params.version, x.params.apiBaseUrl, null)
-  })
-
   static Map resolveArtifact(
     String repo,
     OS.Arch arch,
@@ -347,16 +333,6 @@ public class GitSemverInstallation {
       sha256SumsDigest: resolved.sha256SumsDigest
     ]
   }
-
-  static def os = Loggy.wrap({ def x ->
-    x.os = OS.getOs(x.params.os)
-    x.os ? x : null
-  })
-
-  static def arch = Loggy.wrap({ def x ->
-    x.arch = OS.getArch(x.params.arch)
-    x.arch ? x : null
-  })
 
   static void resetCaches() {
     GitHubClient.resetCaches()

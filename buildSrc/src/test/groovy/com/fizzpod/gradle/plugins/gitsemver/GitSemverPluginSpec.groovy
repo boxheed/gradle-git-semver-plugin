@@ -153,7 +153,6 @@ class GitSemverPluginSpec extends Specification {
       os: null,
       arch: null,
       ttl: 60_000L,
-      stable: stableFlag,
       defaultVersion: '0.0.0'
     ])
     task.runTask()
@@ -169,35 +168,16 @@ class GitSemverPluginSpec extends Specification {
     stableFlag << [true, false]
   }
 
-  def "explicit PSanetra/git-semver repository invokes legacy CLI flags"() {
-    setup:
-    def root = fsFixture.getCurrentPath().toFile()
-    OfflineTestSupport.initGitRepo(root)
-    File argsLog = new File(root, 'stub-args.log')
-    OfflineTestSupport.installStubBinary(root, [
-      repository: 'PSanetra/git-semver',
-      argsLog: argsLog,
-      latestOutput: '1.2.3',
-      nextUnstableOutput: '1.3.0-alpha.1'
-    ])
-    Project project = ProjectBuilder.builder().withProjectDir(root).build()
-    new GitSemverPlugin().apply(project)
-    def extension = project.extensions.getByName(GitSemverPlugin.NAME)
-    extension.repository.set('PSanetra/git-semver')
-    extension.stable.set(false)
-
-    when:
-    def cur = project.getTasksByName(GitSemverCurrentVersionTask.NAME, false).iterator().next()
-    def nxt = project.getTasksByName(GitSemverNextVersionTask.NAME, false).iterator().next()
-    cur.runTask()
-    nxt.runTask()
-
-    then:
-    cur.currentVersion.get() == '1.2.3'
-    argsLog.readLines() == [
-      "latest -w ${root.absolutePath}",
-      "next --stable=false -w ${root.absolutePath}"
-    ]
+  def "stable is removed from task and ValueSource inputs and deprecated on extension"() {
+    expect:
+    !GitSemverCurrentVersionTask.methods.any { it.name == 'getStable' }
+    !GitSemverNextVersionTask.methods.any { it.name == 'getStable' }
+    !GitSemverTagTask.methods.any { it.name == 'getStable' }
+    !GitSemverValueSource.Params.methods.any { it.name == 'getStable' }
+    GitSemverPluginExtension.getMethod('getStable').isAnnotationPresent(Deprecated)
+    GitSemverPluginExtension.getMethod('getFlags').isAnnotationPresent(Deprecated)
+    GitSemverPluginExtension.getDeclaredField('resolve').isAnnotationPresent(Deprecated)
+    GitSemverPluginExtension.GitSemverVersionResolver.isAnnotationPresent(Deprecated)
   }
 
   def "run GitSemverNextVersionTask throws on non-zero exit"() {
