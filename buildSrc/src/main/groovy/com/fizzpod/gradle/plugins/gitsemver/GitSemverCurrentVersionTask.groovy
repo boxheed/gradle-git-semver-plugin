@@ -106,28 +106,40 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
   }
 
   public static String run(ExecOperations execOperations, Map context) {
+    if (context == null) {
+      throw new RuntimeException('Unable to run git-semver: missing execution context')
+    }
     def repoStatus = GitRepoStatus.inspect(execOperations, context.projectDir)
     if (repoStatus != GitRepoStatus.State.VALID) {
       Loggy.warn(repoStatus.warningMessage(context.projectDir))
       return context.defaultVersion ?: GitSemverPluginExtension.DEFAULT_VERSION
     }
-    context.mode = GitSemverReleaseTarget.isLegacyRepository(context.repository as String) ? 'latest' : 'current'
-    def res = Optional.ofNullable(context)
+    boolean legacy = GitSemverReleaseTarget.isLegacyRepository(context.repository as String)
+    context.mode = legacy ? 'latest' : 'current'
+    def resolved = Optional.ofNullable(context)
       .map { x -> GitSemverInstallTask.location(x) }
       .map { x -> GitSemverInstallTask.ttl(x) }
       .map { x -> GitSemverInstallTask.install(x) }
       .map { x -> GitSemverCurrentVersionTask.command(x) }
-      .map { x -> Command.execute(execOperations, x) }
-      .map { x ->
-        if (x.exit == 0) {
-          return x
-        }
-        Loggy.error('Could not determine version: {}', x.serr)
-        return null
-      }
-      .map { x -> x.sout.trim() }
-      .orElseThrow { -> new RuntimeException('Unable to run git-semver') }
-    return res
+      .orElseThrow { -> new RuntimeException('Unable to run git-semver: unable to resolve git-semver binary') }
+    def executed = Command.execute(execOperations, resolved)
+    if (executed.exit != 0) {
+      String errDetail = (executed.serr ?: '').toString().trim()
+      Loggy.error('Could not determine version (exit {}): {}', executed.exit, errDetail)
+      throw new RuntimeException(
+        errDetail ? "Unable to run git-semver: ${errDetail}" : "Unable to run git-semver (exit ${executed.exit})"
+      )
+    }
+    String stdout = (executed.sout ?: '').toString()
+    if (legacy) {
+      return stdout.trim()
+    }
+    try {
+      return GitSemverJsonParser.parseCurrent(stdout).version
+    } catch (IllegalArgumentException e) {
+      Loggy.error('Invalid JSON output from git-semver current: {}', e.message)
+      throw new RuntimeException("Unable to run git-semver: ${e.message}", e)
+    }
   }
 
   static def command = Loggy.wrap({ x ->
@@ -141,6 +153,7 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
       commandParts.add('current')
       commandParts.add('--repo')
       commandParts.add(x.projectDir.getAbsolutePath())
+      commandParts.add('--json')
     }
     x.commandParts = commandParts
     return x

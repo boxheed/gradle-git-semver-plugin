@@ -33,6 +33,23 @@ org.gradle.workers.max=1
 ${extraConfig}
 version = gitSemver.computedVersion.get()
 
+tasks.named('nextSemver') {
+  doLast {
+    println "NEXT_CURRENT=\${currentVersion.getOrNull()}"
+    println "NEXT_VERSION=\${nextVersion.getOrNull()}"
+    println "NEXT_BUMP=\${bump.getOrNull()}"
+  }
+}
+
+tasks.named('tagSemver') {
+  doLast {
+    println "TAG_CREATED=\${createdTag.getOrNull()}"
+    println "TAG_VERSION=\${taggedVersion.getOrNull()}"
+    println "TAG_KIND=\${tagKind.getOrNull()}"
+    println "TAG_DRY_RUN=\${dryRun.getOrNull()}"
+  }
+}
+
 tasks.register('printVersion') {
   doLast {
     println "PROJECT_VERSION=\${project.version}"
@@ -78,8 +95,11 @@ tasks.register('printVersion') {
     rustResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
     rustResult.output.contains('1.2.3')
     rustResult.output.contains('1.3.0')
-    argsLog.readLines().any { it == "current --repo ${projectDir.absolutePath}" }
-    argsLog.readLines().any { it == "next --repo ${projectDir.absolutePath}" }
+    rustResult.output.contains('NEXT_CURRENT=1.2.3')
+    rustResult.output.contains('NEXT_VERSION=1.3.0')
+    rustResult.output.contains('NEXT_BUMP=minor')
+    argsLog.readLines().any { it == "current --repo ${projectDir.absolutePath} --json" }
+    argsLog.readLines().any { it == "next --repo ${projectDir.absolutePath} --json" }
 
     when:
     argsLog.text = ''
@@ -89,7 +109,7 @@ tasks.register('printVersion') {
     then:
     rustStableFalseResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
     rustStableFalseResult.output.contains('1.3.0')
-    argsLog.readLines().every { it == "next --repo ${projectDir.absolutePath}" || it == "current --repo ${projectDir.absolutePath}" }
+    argsLog.readLines().every { it == "next --repo ${projectDir.absolutePath} --json" }
 
     when:
     argsLog.text = ''
@@ -107,6 +127,9 @@ tasks.register('printVersion') {
     legacyResult.task(':semver').outcome == TaskOutcome.SUCCESS
     legacyResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
     legacyResult.output.contains('1.3.0-alpha.1')
+    legacyResult.output.contains('NEXT_CURRENT=null')
+    legacyResult.output.contains('NEXT_VERSION=1.3.0-alpha.1')
+    legacyResult.output.contains('NEXT_BUMP=null')
     argsLog.readLines().any { it == "latest -w ${projectDir.absolutePath}" }
     argsLog.readLines().any { it == "next --stable=false -w ${projectDir.absolutePath}" }
   }
@@ -133,9 +156,10 @@ tasks.register('printVersion') {
     dirtyResult.output.contains('dirty.txt')
   }
 
-  def "tagSemver tags clean repo with configured prefix and fails on dirty tree"() {
+  def "tagSemver delegates to git-semver tag --json for default, custom, and empty prefix and enforces guardrails"() {
     given:
-    OfflineTestSupport.installStubBinary(projectDir, [nextStableOutput: '1.4.0'])
+    File argsLog = new File(projectDir, 'stub-args.log')
+    OfflineTestSupport.installStubBinary(projectDir, [argsLog: argsLog, nextStableOutput: '1.4.0'])
     writeBuildFile("gitSemver { prefix = 'rel-' }")
     commitProjectFiles()
 
@@ -144,20 +168,47 @@ tasks.register('printVersion') {
 
     then:
     okResult.task(':tagSemver').outcome == TaskOutcome.SUCCESS
+    okResult.output.contains('TAG_CREATED=rel-1.4.0')
+    okResult.output.contains('TAG_VERSION=1.4.0')
+    okResult.output.contains('TAG_KIND=annotated')
+    okResult.output.contains('TAG_DRY_RUN=false')
     OfflineTestSupport.runProcess(projectDir, ['git', 'tag', '--list']).sout.readLines() == ['rel-1.4.0']
+    OfflineTestSupport.runProcess(projectDir, ['git', 'cat-file', '-t', 'rel-1.4.0']).sout.trim() == 'tag'
+    argsLog.readLines().any { it == "tag --repo ${projectDir.absolutePath} --prefix rel- --json" }
 
-    when:
+    when: 'empty prefix creates bare annotated tag'
+    writeBuildFile("gitSemver { prefix = '' }")
+    commitProjectFiles('chore: empty prefix')
+    BuildResult emptyPrefixResult = runner('tagSemver', '--console=plain').build()
+
+    then:
+    emptyPrefixResult.task(':tagSemver').outcome == TaskOutcome.SUCCESS
+    OfflineTestSupport.runProcess(projectDir, ['git', 'cat-file', '-t', '1.4.0']).sout.trim() == 'tag'
+    argsLog.readLines().any { it == "tag --repo ${projectDir.absolutePath} --prefix  --json" }
+
+    when: 'dirty working tree fails without creating another tag'
     new File(projectDir, 'dirty.txt').text = 'dirty'
     BuildResult failResult = runner('tagSemver', '--console=plain').buildAndFail()
 
     then:
     failResult.output.contains('Unable to tag repository')
-    OfflineTestSupport.runProcess(projectDir, ['git', 'tag', '--list']).sout.readLines() == ['rel-1.4.0']
+    OfflineTestSupport.runProcess(projectDir, ['git', 'tag', '--list']).sout.readLines().sort() == ['1.4.0', 'rel-1.4.0']
+
+    when: 'null bump fails cleanly'
+    new File(projectDir, 'dirty.txt').delete()
+    OfflineTestSupport.installStubBinary(projectDir, [latestOutput: '1.4.0', nextStableOutput: '1.4.0', bump: null])
+    BuildResult noBumpResult = runner('tagSemver', '--console=plain').buildAndFail()
+
+    then:
+    noBumpResult.output.contains('Unable to tag repository')
+    noBumpResult.output.contains('bump')
   }
 
-  def "computedVersion wires into project.version across clean, ahead, dirty, and custom suffix"() {
+  def "computedVersion uses single next --json call and wires into project.version across clean, ahead, dirty, and custom suffix"() {
     given:
+    File argsLog = new File(projectDir, 'stub-args.log')
     OfflineTestSupport.installStubBinary(projectDir, [
+      argsLog: argsLog,
       latestOutput: '1.2.3',
       nextStableOutput: '1.2.3'
     ])
@@ -169,6 +220,7 @@ tasks.register('printVersion') {
 
     then:
     cleanResult.output.contains('PROJECT_VERSION=1.2.3')
+    argsLog.readLines() == ["next --repo ${projectDir.absolutePath} --json"]
 
     when:
     OfflineTestSupport.installStubBinary(projectDir, [
@@ -193,22 +245,43 @@ tasks.register('printVersion') {
     dirtyResult.output.contains('PROJECT_VERSION=1.2.3-dev')
   }
 
-  def "semver and nextSemver fail cleanly on non-zero stub exit"() {
+  def "semver, nextSemver, and tagSemver fail cleanly on non-zero exit and invalid JSON"() {
     given:
     OfflineTestSupport.installStubBinary(projectDir, [
       latestExit: 1,
       latestErr: 'latest boom',
       nextExit: 2,
-      nextErr: 'next boom'
+      nextErr: 'next boom',
+      tagExit: 3,
+      tagErr: 'tag boom'
     ])
     writeBuildFile()
 
     when:
     BuildResult latestFail = runner('semver', '--console=plain').buildAndFail()
     BuildResult nextFail = runner('nextSemver', '--console=plain').buildAndFail()
+    BuildResult tagFail = runner('tagSemver', '--console=plain').buildAndFail()
 
     then:
     latestFail.output.contains('Unable to run git-semver')
     nextFail.output.contains('Unable to run git-semver')
+    tagFail.output.contains('Unable to tag repository')
+
+    when: 'plain-text stdout is strictly rejected in Rust mode'
+    OfflineTestSupport.installStubBinary(projectDir, [
+      currentRawOutput: '1.2.3',
+      nextRawOutput: '1.3.0',
+      tagRawOutput: 'v1.3.0'
+    ])
+    BuildResult badCur = runner('semver', '--console=plain').buildAndFail()
+    BuildResult badNext = runner('nextSemver', '--console=plain').buildAndFail()
+    BuildResult badTag = runner('tagSemver', '--console=plain').buildAndFail()
+    BuildResult badComputed = runner('printVersion', '--console=plain').build()
+
+    then:
+    badCur.output.contains('Unable to run git-semver')
+    badNext.output.contains('Unable to run git-semver')
+    badTag.output.contains('Unable to tag repository')
+    badComputed.output.contains('PROJECT_VERSION=0.0.0-LATEST-FAILED')
   }
 }

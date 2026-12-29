@@ -106,7 +106,7 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     task.currentVersion.get() == '1.2.3'
-    argsLog.readLines() == ["current --repo ${root.absolutePath}"]
+    argsLog.readLines() == ["current --repo ${root.absolutePath} --json"]
   }
 
   def "run GitSemverCurrentVersionTask throws on non-zero exit"() {
@@ -123,11 +123,12 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     RuntimeException ex = thrown()
-    ex.message == 'Unable to run git-semver'
+    ex.message.startsWith('Unable to run git-semver')
+    ex.message.contains('boom')
   }
 
   @Unroll
-  def "run GitSemverNextVersionTask passes Rust next --repo args with stable=#stableFlag"() {
+  def "run GitSemverNextVersionTask passes Rust next --repo --json args with stable=#stableFlag"() {
     setup:
     def root = fsFixture.getCurrentPath().toFile()
     OfflineTestSupport.initGitRepo(root)
@@ -159,7 +160,10 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     result == '1.3.0'
-    argsLog.readLines().every { it == "next --repo ${root.absolutePath}" }
+    task.currentVersion.get() == '1.2.3'
+    task.nextVersion.get() == '1.3.0'
+    task.bump.get() == 'minor'
+    argsLog.readLines().every { it == "next --repo ${root.absolutePath} --json" }
 
     where:
     stableFlag << [true, false]
@@ -210,7 +214,8 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     RuntimeException ex = thrown()
-    ex.message == 'Unable to run git-semver'
+    ex.message.startsWith('Unable to run git-semver')
+    ex.message.contains('next failed')
   }
 
   def "run GitSemverInstallAllTask downloads all five Rust targets with SHA256SUMS"() {
@@ -383,6 +388,11 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     OfflineTestSupport.runProcess(root, ['git', 'tag', '--list']).sout.readLines() == ['v1.3.0']
+    OfflineTestSupport.runProcess(root, ['git', 'cat-file', '-t', 'v1.3.0']).sout.trim() == 'tag'
+    task.createdTag.get() == 'v1.3.0'
+    task.taggedVersion.get() == '1.3.0'
+    task.tagKind.get() == 'annotated'
+    task.dryRun.get() == false
 
     when:
     extension.prefix.set('release-')
@@ -391,7 +401,8 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     OfflineTestSupport.runProcess(root, ['git', 'tag', '--list']).sout.readLines().sort() == ['release-1.3.0', 'v1.3.0']
-    argsLog.readLines().last() == "next --repo ${root.absolutePath}"
+    OfflineTestSupport.runProcess(root, ['git', 'cat-file', '-t', 'release-1.3.0']).sout.trim() == 'tag'
+    argsLog.readLines().last() == "tag --repo ${root.absolutePath} --prefix release- --json"
   }
 
   def "run GitSemverTagTask fails without tagging on dirty tree or duplicate tag"() {
@@ -409,7 +420,8 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     RuntimeException dirtyEx = thrown()
-    dirtyEx.message == 'Unable to tag repository'
+    dirtyEx.message.startsWith('Unable to tag repository')
+    dirtyEx.message.contains('dirty')
     OfflineTestSupport.runProcess(root, ['git', 'tag', '--list']).sout.trim() == ''
 
     when:
@@ -419,7 +431,8 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     RuntimeException dupEx = thrown()
-    dupEx.message == 'Unable to tag repository'
+    dupEx.message.startsWith('Unable to tag repository')
+    dupEx.message.contains('already exists')
   }
 
   def "GitSemverCurrentVersionTask and NextVersionTask handle non-git, empty, and worktree repos"() {

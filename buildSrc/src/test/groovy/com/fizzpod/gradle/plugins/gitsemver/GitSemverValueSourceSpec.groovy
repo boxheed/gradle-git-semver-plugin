@@ -80,7 +80,7 @@ class GitSemverValueSourceSpec extends Specification {
     createExtension(root).computedVersion.get() == '1.2.3-SNAPSHOT'
   }
 
-  def "computedVersion uses Rust CLI and treats stable=false as a no-op"() {
+  def "computedVersion uses single Rust next --json call and treats stable=false as a no-op"() {
     given:
     def root = tempDir.resolve('unstable-repo').toFile()
     OfflineTestSupport.initGitRepo(root)
@@ -101,10 +101,40 @@ class GitSemverValueSourceSpec extends Specification {
 
     then:
     version == '1.3.0-SNAPSHOT'
-    argsLog.readLines() == [
-      "current --repo ${root.absolutePath}",
-      "next --repo ${root.absolutePath}"
-    ]
+    argsLog.readLines() == ["next --repo ${root.absolutePath} --json"]
+  }
+
+  def "computedVersion marks snapshot when bump is non-null or next differs from current even on clean tree"() {
+    given:
+    def root = tempDir.resolve('bump-snapshot-repo').toFile()
+    OfflineTestSupport.initGitRepo(root)
+
+    when: 'explicit bump with equal current and next'
+    OfflineTestSupport.installStubBinary(root, [
+      latestOutput: '1.2.3',
+      nextStableOutput: '1.2.3',
+      bump: 'patch'
+    ])
+    then:
+    createExtension(root).computedVersion.get() == '1.2.3-SNAPSHOT'
+
+    when: 'null bump but next differs from current'
+    OfflineTestSupport.installStubBinary(root, [
+      latestOutput: '1.2.3',
+      nextStableOutput: '1.2.4',
+      bump: null
+    ])
+    then:
+    createExtension(root).computedVersion.get() == '1.2.4-SNAPSHOT'
+
+    when: 'clean with null bump and equal current and next'
+    OfflineTestSupport.installStubBinary(root, [
+      latestOutput: '1.2.3',
+      nextStableOutput: '1.2.3',
+      bump: null
+    ])
+    then:
+    createExtension(root).computedVersion.get() == '1.2.3'
   }
 
   def "computedVersion uses legacy CLI when repository is PSanetra/git-semver"() {
@@ -286,7 +316,11 @@ class GitSemverValueSourceSpec extends Specification {
     OS.Arch arch = OS.getArch('current')
     String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
     String assetName = "git-semver_v2.1.0_${os.id}_${arch.id}.tgz"
-    byte[] tgz = OfflineTestSupport.createTgzBytes(tempDir, innerName, '#!/bin/sh\nif [ "$1" = "current" ]; then printf "2.1.0"; else printf "2.1.0"; fi\n')
+    byte[] tgz = OfflineTestSupport.createTgzBytes(
+      tempDir,
+      innerName,
+      StubBinaryFactory.rustStubScript([latestOutput: '2.1.0', nextStableOutput: '2.1.0'])
+    )
     server.stubReleaseForAssets('custom-org/git-semver', 'v2.1.0', 'v2.1.0', [(assetName): tgz])
     GitHubClient.apiBaseUrl = 'https://invalid.example.test'
 
@@ -300,36 +334,72 @@ class GitSemverValueSourceSpec extends Specification {
     GitSemverCache.binaryFile(new File(root, '.git-semver'), 'custom-org/git-semver', 'v2.1.0', os, arch).exists()
   }
 
-  def "returns LATEST-FAILED sentinel when latest command exits non-zero"() {
+  def "returns LATEST-FAILED sentinel when Rust next --json fails or emits invalid JSON"() {
     given:
-    def root = tempDir.resolve('latest-fail').toFile()
+    def root = tempDir.resolve('next-json-fail').toFile()
     OfflineTestSupport.initGitRepo(root)
-    OfflineTestSupport.installStubBinary(root, [latestExit: 1, latestErr: 'boom'])
-    Project project = ProjectBuilder.builder().withProjectDir(root).build()
-    new GitSemverPlugin().apply(project)
-    def extension = project.extensions.getByName(GitSemverPlugin.NAME)
+    File argsLog = new File(root, 'stub-args.log')
+    OfflineTestSupport.installStubBinary(root, [argsLog: argsLog, nextExit: 1, nextErr: 'boom'])
 
     expect:
-    extension.computedVersion.get() == '0.0.0-LATEST-FAILED'
+    createExtension(root).computedVersion.get() == '0.0.0-LATEST-FAILED'
+    argsLog.readLines() == ["next --repo ${root.absolutePath} --json"]
+
+    when: 'plain-text stdout'
+    OfflineTestSupport.installStubBinary(root, [nextRawOutput: '1.2.3'])
+    then:
+    createExtension(root).computedVersion.get() == '0.0.0-LATEST-FAILED'
+
+    when: 'malformed JSON'
+    OfflineTestSupport.installStubBinary(root, [nextRawOutput: '{bad'])
+    then:
+    createExtension(root).computedVersion.get() == '0.0.0-LATEST-FAILED'
+
+    when: 'empty stdout on exit 0'
+    OfflineTestSupport.installStubBinary(root, [nextRawOutput: ''])
+    then:
+    createExtension(root).computedVersion.get() == '0.0.0-LATEST-FAILED'
+
+    when: 'missing bump key'
+    OfflineTestSupport.installStubBinary(root, [nextRawOutput: '{"current":"1.2.3","next":"1.2.3"}'])
+    then:
+    createExtension(root).computedVersion.get() == '0.0.0-LATEST-FAILED'
   }
 
-  def "falls back to currentVersion when next command exits non-zero"() {
+  def "legacy PSanetra/git-semver returns LATEST-FAILED when latest fails and falls back to currentVersion when next fails"() {
     given:
-    def root = tempDir.resolve('next-fail').toFile()
+    def root = tempDir.resolve('legacy-fallback').toFile()
     OfflineTestSupport.initGitRepo(root)
     OfflineTestSupport.installStubBinary(root, [
+      repository: 'PSanetra/git-semver',
+      latestExit: 1,
+      latestErr: 'latest boom'
+    ])
+    def failExt = createExtension(root)
+    failExt.repository.set('PSanetra/git-semver')
+
+    expect:
+    failExt.computedVersion.get() == '0.0.0-LATEST-FAILED'
+
+    when:
+    OfflineTestSupport.installStubBinary(root, [
+      repository: 'PSanetra/git-semver',
       latestOutput: '1.2.3',
       nextExit: 1,
       nextErr: 'next failed'
     ])
+    def okExt = createExtension(root)
+    okExt.repository.set('PSanetra/git-semver')
 
-    expect:
-    createExtension(root).computedVersion.get() == '1.2.3'
+    then:
+    okExt.computedVersion.get() == '1.2.3'
 
     when:
     new File(root, 'dirty.txt').text = 'dirty'
+    def dirtyExt = createExtension(root)
+    dirtyExt.repository.set('PSanetra/git-semver')
 
     then:
-    createExtension(root).computedVersion.get() == '1.2.3-SNAPSHOT'
+    dirtyExt.computedVersion.get() == '1.2.3-SNAPSHOT'
   }
 }

@@ -51,7 +51,18 @@ Configuration-cache-safe overrides follow the precedence `gitSemver { ... }` DSL
 | `binary`     | `-PgitSemver.binary`     | `GIT_SEMVER_BINARY`       | unset                    |
 | `apiBaseUrl` | `-PgitSemver.apiBaseUrl` | `GIT_SEMVER_API_BASE_URL` | `https://api.github.com` |
 
-To temporarily fall back to legacy `PSanetra/git-semver` releases and CLI flags (`latest -w <dir>`, `next --stable=<bool> -w <dir>`), set `repository = "PSanetra/git-semver"` (or pass `-PgitSemver.repository=PSanetra/git-semver` / `GIT_SEMVER_REPOSITORY=PSanetra/git-semver`).
+### `--json` CLI Contract & Tagging Semantics
+
+When running against `boxheed/git-semver` (the default) or any non-legacy repository (including local `gitSemver.binary` overrides without setting `repository = "PSanetra/git-semver"`), the plugin strictly invokes the `--json` CLI contract and validates every response against its required schema (no silent plain-text fallback):
+
+- **`semver`:** Runs `git-semver current --repo <projectDir> --json` expecting `{"version":"<str>"}`, outputs the plain version, and populates the task's internal `currentVersion` property.
+- **`nextSemver`:** Runs `git-semver next --repo <projectDir> --json` expecting `{"current":"<str>","next":"<str>","bump":"major"|"minor"|"patch"|null}`, outputs the plain `next` version, and populates internal `currentVersion`, `nextVersion`, and `bump` properties (`bump` is unset when `null`). `stable` is accepted as a no-op.
+- **`computedVersion`:** Executes a **single** `git-semver next --repo <projectDir> --json` call (eliminating the redundant `current` call). It appends `snapshotSuffix` when the working tree is dirty, `bump != null`, or `next != current`. Non-zero exits or invalid JSON return `0.0.0-LATEST-FAILED`.
+- **`tagSemver`:** Delegates tag creation directly to `git-semver tag --repo <projectDir> --prefix <prefix> --json` expecting `{"tag":"<str>","version":"<str>","dry_run":<bool>,"kind":"annotated"|"lightweight"}`, and populates internal `createdTag`, `taggedVersion`, `tagKind`, and `dryRun` properties. Tags are **annotated** by default (requiring Git committer identity), and `git-semver tag` enforces its pre-flight guardrails: valid repository/HEAD, required releasable bump (`bump != null`), clean working tree, valid ref name, and duplicate-tag rejection.
+
+Malformed JSON, empty stdout on exit `0`, or schema violations fail loudly with actionable diagnostics in `semver`, `nextSemver`, and `tagSemver`. Unknown extra JSON fields are ignored for forward compatibility.
+
+To temporarily fall back to legacy `PSanetra/git-semver` releases, plain-text CLI flags (`latest -w <dir>`, `next --stable=<bool> -w <dir>`), two-call `computedVersion` (with `next`-failure fallback to `currentVersion`), and manual lightweight `git tag` creation, set `repository = "PSanetra/git-semver"` (or pass `-PgitSemver.repository=PSanetra/git-semver` / `GIT_SEMVER_REPOSITORY=PSanetra/git-semver`).
 
 ## Usage Examples
 
@@ -70,13 +81,13 @@ To use the plugin, simply run the following Gradle tasks:
 
 ## Available Tasks
 
-- **semver**: Retrieves the current semantic version of the project based on the Git tags.
+- **semver**: Retrieves the current semantic version of the project via `git-semver current --repo <dir> --json` (or legacy `latest -w <dir>` for `PSanetra/git-semver`).
 
-- **nextSemver**: Calculates the next semantic version based on the current version and the commit history.
+- **nextSemver**: Calculates the next semantic version via `git-semver next --repo <dir> --json` (or legacy `next --stable=<bool> -w <dir>` for `PSanetra/git-semver`).
 
 - **gitStatus**: Provides the status of the current versioning, showing any changes that might affect the version.
 
-- **tagSemver**: Creates a new Git tag for the current version, effectively marking a release point in the repository.
+- **tagSemver**: Creates a new annotated Git tag by delegating to `git-semver tag --repo <dir> --prefix <prefix> --json` (with bump, clean-tree, ref-name, and duplicate-tag guardrails), or creates a lightweight tag via `git tag` when `repository = "PSanetra/git-semver"`.
 
 - **installSemver**: Installs the current version of the project, potentially preparing it for deployment.
 

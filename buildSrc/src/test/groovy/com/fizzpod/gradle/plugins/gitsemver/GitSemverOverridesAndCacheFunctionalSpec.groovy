@@ -162,8 +162,9 @@ tasks.register('printConfig') {
   def "local binary override runs tasks completely offline and fails cleanly when invalid"() {
     given:
     OfflineTestSupport.createExecutableStub(new File(projectDir, 'tools/local-bin'), [
-      latestOutput: '4.5.6',
-      nextStableOutput: '4.5.6'
+      latestOutput: '4.5.5',
+      nextStableOutput: '4.5.6',
+      bump: 'patch'
     ])
     writeBuildFile()
     commitProjectFiles()
@@ -175,9 +176,10 @@ tasks.register('printConfig') {
     res.task(':semver').outcome == TaskOutcome.SUCCESS
     res.task(':nextSemver').outcome == TaskOutcome.SUCCESS
     res.task(':tagSemver').outcome == TaskOutcome.SUCCESS
-    res.output.contains('PROJECT_VERSION=4.5.6')
+    res.output.contains('PROJECT_VERSION=4.5.6-SNAPSHOT')
     !new File(projectDir, '.git-semver').exists()
     OfflineTestSupport.runProcess(projectDir, ['git', 'tag', '--list']).sout.readLines() == ['v4.5.6']
+    OfflineTestSupport.runProcess(projectDir, ['git', 'cat-file', '-t', 'v4.5.6']).sout.trim() == 'tag'
 
     when: 'invalid missing path'
     BuildResult missingRes = runner([:], 'printConfig', '-PgitSemver.binary=tools/does-not-exist', '--console=plain').buildAndFail()
@@ -211,7 +213,7 @@ tasks.register('printConfig') {
     String ext = os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'
     String assetName = "git-semver-v0.2.0-${target}${ext}"
     byte[] archive = OfflineTestSupport.createRustArchiveBytes(
-      projectPath, 'v0.2.0', target, ext, '#!/bin/sh\nprintf "0.2.0"\n'
+      projectPath, 'v0.2.0', target, ext, StubBinaryFactory.rustStubScript([latestOutput: '0.2.0', nextStableOutput: '0.2.0'])
     )
     server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', [(assetName): archive])
     writeBuildFile()
@@ -270,7 +272,7 @@ tasks.register('printConfig') {
     String rustAsset = "git-semver-v0.2.0-${target}${ext}"
     String legacyAsset = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
     byte[] rustArchive = OfflineTestSupport.createRustArchiveBytes(
-      projectPath, 'v0.2.0', target, ext, '#!/bin/sh\nif [ "$1" = "current" ]; then printf "0.2.0"; else printf "0.2.0"; fi\n'
+      projectPath, 'v0.2.0', target, ext, StubBinaryFactory.rustStubScript([latestOutput: '0.2.0', nextStableOutput: '0.2.0'])
     )
     byte[] legacyArchive = OfflineTestSupport.createTgzBytes(
       projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "6.10.0"; else printf "6.10.0"; fi\n'
@@ -315,46 +317,53 @@ tasks.register('printConfig') {
     writeBuildFile()
 
     when: 'first run stores configuration cache'
-    BuildResult run1 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-a', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+    BuildResult run1 = runner([:], 'printConfig', 'semver', 'nextSemver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-a', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.location=.cache-a', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
 
     then:
     run1.output.contains('PROJECT_VERSION=1.1.1')
     run1.output.contains('Configuration cache entry stored')
 
     when: 'second run with identical inputs reuses configuration cache'
-    BuildResult run2 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-a', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+    BuildResult run2 = runner([:], 'printConfig', 'semver', 'nextSemver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-a', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.location=.cache-a', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
 
     then:
     run2.output.contains('PROJECT_VERSION=1.1.1')
     run2.output.contains('Reusing configuration cache')
 
     when: 'changing binary invalidates configuration cache'
-    BuildResult run3 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+    BuildResult run3 = runner([:], 'printConfig', 'semver', 'nextSemver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-a/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.location=.cache-a', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
 
     then:
     run3.output.contains('PROJECT_VERSION=2.2.2')
     !run3.output.contains('Reusing configuration cache')
 
     when: 'changing repository invalidates configuration cache'
-    BuildResult run4 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+    BuildResult run4 = runner([:], 'printConfig', 'semver', 'nextSemver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v1.1.1', '-PgitSemver.location=.cache-a', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
 
     then:
     run4.output.contains('CFG_REPO=org-b/repo')
     !run4.output.contains('Reusing configuration cache')
 
     when: 'changing version invalidates configuration cache'
-    BuildResult run5 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v2.2.2', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
+    BuildResult run5 = runner([:], 'printConfig', 'semver', 'nextSemver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v2.2.2', '-PgitSemver.location=.cache-a', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
 
     then:
     run5.output.contains('CFG_VERSION=v2.2.2')
     !run5.output.contains('Reusing configuration cache')
 
-    when: 'changing apiBaseUrl invalidates configuration cache'
-    BuildResult run6 = runner([:], 'printConfig', 'semver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v2.2.2', '-PgitSemver.apiBaseUrl=http://127.0.0.1:22222').build()
+    when: 'changing location invalidates configuration cache'
+    BuildResult run6 = runner([:], 'printConfig', 'semver', 'nextSemver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v2.2.2', '-PgitSemver.location=.cache-b', '-PgitSemver.apiBaseUrl=http://127.0.0.1:11111').build()
 
     then:
-    run6.output.contains('CFG_API=http://127.0.0.1:22222')
+    run6.output.contains('CFG_LOCATION=.cache-b')
     !run6.output.contains('Reusing configuration cache')
+
+    when: 'changing apiBaseUrl invalidates configuration cache'
+    BuildResult run7 = runner([:], 'printConfig', 'semver', 'nextSemver', '--configuration-cache', '--console=plain', '-PgitSemver.binary=tools/bin-b', '-PgitSemver.repository=org-b/repo', '-PgitSemver.version=v2.2.2', '-PgitSemver.location=.cache-b', '-PgitSemver.apiBaseUrl=http://127.0.0.1:22222').build()
+
+    then:
+    run7.output.contains('CFG_API=http://127.0.0.1:22222')
+    !run7.output.contains('Reusing configuration cache')
   }
 
   def "configuration cache reuses unchanged env var builds and invalidates when env vars change"() {
