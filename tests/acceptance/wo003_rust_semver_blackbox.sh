@@ -76,7 +76,13 @@ PY
 echo "[acceptance] Publishing plugin under test to temporary Maven repo $M2_REPO"
 cat >"$TMP_DIR/publish-stub.sh" <<'EOF'
 #!/usr/bin/env bash
-printf '9.9.9-qa'
+if [[ "${1:-}" == "current" ]]; then
+  printf '{"version":"9.9.9-qa"}\n'
+elif [[ "${1:-}" == "next" ]]; then
+  printf '{"current":"9.9.9-qa","next":"9.9.9-qa","bump":null}\n'
+else
+  printf '9.9.9-qa'
+fi
 EOF
 chmod +x "$TMP_DIR/publish-stub.sh"
 (
@@ -191,26 +197,55 @@ def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
 def rust_script(current_out, next_out, tag_label):
+    bump_json = "null" if current_out == next_out else '"patch"'
     return (
         "#!/usr/bin/env bash\n"
         f"echo \"RUST_BIN[{tag_label}] $*\" >> \"{cli_log}\"\n"
-        "for arg in \"$@\"; do\n"
-        "  case \"$arg\" in\n"
-        "    -w|--stable=*|--json)\n"
-        "      echo \"ERROR: unsupported flag in rust git-semver: $arg\" >&2\n"
+        "cmd=\"${1:-}\"\n"
+        "shift || true\n"
+        "has_json=0\n"
+        "repo_dir=\"\"\n"
+        "prefix=\"\"\n"
+        "while [[ $# -gt 0 ]]; do\n"
+        "  case \"$1\" in\n"
+        "    -w|--stable=*)\n"
+        "      echo \"ERROR: unsupported legacy flag in rust git-semver: $1\" >&2\n"
         "      exit 2\n"
+        "      ;;\n"
+        "    --json)\n"
+        "      has_json=1\n"
+        "      shift\n"
+        "      ;;\n"
+        "    --repo)\n"
+        "      repo_dir=\"${2:-}\"\n"
+        "      shift 2\n"
+        "      ;;\n"
+        "    --prefix)\n"
+        "      prefix=\"${2:-}\"\n"
+        "      shift 2\n"
+        "      ;;\n"
+        "    *)\n"
+        "      shift\n"
         "      ;;\n"
         "  esac\n"
         "done\n"
-        "cmd=\"${1:-}\"\n"
-        "if [[ \"$cmd\" == \"current\" && \"${2:-}\" == \"--repo\" && -n \"${3:-}\" ]]; then\n"
-        f"  printf '%s\\n' '{current_out}'\n"
+        "if [[ \"$has_json\" -ne 1 ]]; then\n"
+        "  echo \"ERROR: missing --json flag\" >&2\n"
+        "  exit 2\n"
+        "fi\n"
+        "if [[ \"$cmd\" == \"current\" && -n \"$repo_dir\" ]]; then\n"
+        f"  printf '{{\"version\":\"%s\"}}\\n' '{current_out}'\n"
         "  exit 0\n"
-        "elif [[ \"$cmd\" == \"next\" && \"${2:-}\" == \"--repo\" && -n \"${3:-}\" ]]; then\n"
-        f"  printf '%s\\n' '{next_out}'\n"
+        "elif [[ \"$cmd\" == \"next\" && -n \"$repo_dir\" ]]; then\n"
+        f"  printf '{{\"current\":\"%s\",\"next\":\"%s\",\"bump\":{bump_json}}}\\n' '{current_out}' '{next_out}'\n"
+        "  exit 0\n"
+        "elif [[ \"$cmd\" == \"tag\" && -n \"$repo_dir\" ]]; then\n"
+        f"  full_tag=\"${{prefix}}{next_out}\"\n"
+        "  git -C \"$repo_dir\" tag -a \"$full_tag\" -m \"Release $full_tag\"\n"
+        f"  printf '{{\"tag\":\"%s\",\"version\":\"%s\",\"dry_run\":false,\"kind\":\"annotated\"}}\\n' \"$full_tag\" '{next_out}'\n"
         "  exit 0\n"
         "fi\n"
-        "echo \"ERROR: invalid args: $*\" >&2\n"
+        "echo \"ERROR: invalid args: $cmd\" >&2\n"
         "exit 2\n"
     ).encode("utf-8")
 
@@ -549,7 +584,7 @@ git -C "$CONSUMER_DIR" add .gitignore settings.gradle build.gradle README.md
 git -C "$CONSUMER_DIR" commit -q -m "chore: initial commit"
 git -C "$CONSUMER_DIR" tag v1.2.3
 
-echo "[acceptance] Case 1: Default boxheed/git-semver resolution, musl preference, SHA256SUMS, and plain-text Rust CLI"
+echo "[acceptance] Case 1: Default boxheed/git-semver resolution, musl preference, SHA256SUMS, and --json Rust CLI"
 LOC_MAIN="$TMP_DIR/loc-main"
 : >"$CLI_LOG"
 out="$(run_gradle "$CONSUMER_DIR" installSemver semver nextSemver printState -PgitSemver.location="$LOC_MAIN" -PgitSemver.apiBaseUrl="$MOCK_URL")"
@@ -590,11 +625,11 @@ if os_id == "linux" and arch_id == "amd64":
 assert "SHA256SUMS" in (m.get("checksumSource") or ""), m
 PY
 
-# Verify plain-text Rust CLI invocations (current --repo / next --repo, no -w / --stable / --json)
-grep -q "RUST_BIN\[musl\] current --repo $CONSUMER_DIR" "$CLI_LOG" || grep -q "current --repo $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-grep -q "next --repo $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-if grep -qE '(-w|--stable=|--json)' "$CLI_LOG"; then
-  echo "[acceptance] FAIL: Unexpected legacy/json flag passed in Rust mode:" >&2
+# Verify --json Rust CLI invocations (current --repo ... --json / next --repo ... --json, no -w / --stable)
+grep -q "RUST_BIN\[musl\] current --repo $CONSUMER_DIR --json" "$CLI_LOG" || grep -q "current --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
+grep -q "next --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
+if grep -qE '(-w|--stable=)' "$CLI_LOG"; then
+  echo "[acceptance] FAIL: Unexpected legacy flag passed in Rust mode:" >&2
   cat "$CLI_LOG" >&2
   exit 1
 fi
@@ -775,7 +810,7 @@ echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
 out="$(run_gradle "$CONSUMER_DIR" nextSemver -PdslRepo="PSanetra/git-semver" -PgitSemver.location="$LOC_LEG" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
 echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
 
-echo "[acceptance] Case 6: Local gitSemver.binary with default repository uses Rust plain-text CLI"
+echo "[acceptance] Case 6: Local gitSemver.binary with default repository uses Rust --json CLI"
 LOCAL_RUST="$CONSUMER_DIR/tools/rust-local"
 mkdir -p "$CONSUMER_DIR/tools"
 cat >"$LOCAL_RUST" <<EOF
@@ -783,25 +818,25 @@ cat >"$LOCAL_RUST" <<EOF
 echo "LOCAL_RUST \$*" >> "$CLI_LOG"
 for arg in "\$@"; do
   case "\$arg" in
-    -w|--stable=*|--json)
+    -w|--stable=*)
       exit 8
       ;;
   esac
 done
-if [[ "\${1:-}" == "current" && "\${2:-}" == "--repo" ]]; then
-  printf '2.0.0\n'
-elif [[ "\${1:-}" == "next" && "\${2:-}" == "--repo" ]]; then
-  printf '2.1.0\n'
+if [[ "\${1:-}" == "current" && "\${2:-}" == "--repo" && "\${4:-}" == "--json" ]]; then
+  printf '{"version":"2.0.0"}\n'
+elif [[ "\${1:-}" == "next" && "\${2:-}" == "--repo" && "\${4:-}" == "--json" ]]; then
+  printf '{"current":"2.0.0","next":"2.1.0","bump":"minor"}\n'
 else
   exit 9
 fi
 EOF
 chmod +x "$LOCAL_RUST"
 : >"$CLI_LOG"
-out="$(run_gradle "$CONSUMER_DIR" printState -PgitSemver.binary="tools/rust-local" -PdslStable=false)"
+out="$(run_gradle "$CONSUMER_DIR" printState semver -PgitSemver.binary="tools/rust-local" -PdslStable=false)"
 echo "$out" | grep -q '^COMPUTED_VERSION=2\.1\.0-SNAPSHOT$' || { echo "$out"; exit 1; }
-grep -q "LOCAL_RUST current --repo $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-grep -q "LOCAL_RUST next --repo $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
+grep -q "LOCAL_RUST current --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
+grep -q "LOCAL_RUST next --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
 
 echo "[acceptance] Case 7: Gradle 9.9.4 --configuration-cache reuse and invalidation across Rust & Legacy overrides"
 init_git_repo "$CC_DIR"
@@ -815,7 +850,7 @@ git -C "$CC_DIR" tag v1.0.0
 CC_LOC="$TMP_DIR/cc-loc"
 CC_LOC_2="$TMP_DIR/cc-loc-2"
 CC_BIN="$TMP_DIR/cc-rust-bin"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf "5.0.0"; else printf "5.0.0"; fi\n' >"$CC_BIN"
+printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"5.0.0"}'\''; else printf '\''{"current":"5.0.0","next":"5.0.0","bump":null}'\''; fi\n' >"$CC_BIN"
 chmod +x "$CC_BIN"
 
 out1="$(run_gradle "$CC_DIR" printState semver --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL")"

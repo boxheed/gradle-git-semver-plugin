@@ -122,6 +122,9 @@ write_stub_binary() {
   local source_key="${9:-boxheed__git-semver}"
   local ver="${10:-v0.2.0}"
   local cli_mode="${11:-rust}"
+  local cur_trimmed next_trimmed
+  cur_trimmed="$(printf '%s' "$current_out" | tr -d '[:space:]')"
+  next_trimmed="$(printf '%s' "$next_stable_out" | tr -d '[:space:]')"
   mkdir -p "$(dirname "$path")"
   cat >"$path" <<EOF
 #!/usr/bin/env bash
@@ -129,27 +132,78 @@ echo "\$0 \$*" >> "$log_file"
 cmd="\${1:-}"
 shift || true
 if [[ "$cli_mode" == "rust" ]]; then
-  for arg in "\$@"; do
-    case "\$arg" in
-      -w|--stable=*|--json)
-        echo "unexpected legacy/json flag in rust mode: \$arg" >&2
+  has_json=0
+  repo_dir=""
+  prefix=""
+  while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+      -w|--stable=*)
+        echo "unexpected legacy flag in rust mode: \$1" >&2
         exit 8
+        ;;
+      --json)
+        has_json=1
+        shift
+        ;;
+      --repo)
+        repo_dir="\${2:-}"
+        shift 2
+        ;;
+      --prefix)
+        prefix="\${2:-}"
+        shift 2
+        ;;
+      *)
+        shift
         ;;
     esac
   done
+  if [[ "\$has_json" -ne 1 ]]; then
+    echo "missing --json flag in rust mode" >&2
+    exit 8
+  fi
   if [[ "\$cmd" == "current" ]]; then
     if [[ "$current_rc" -ne 0 ]]; then
       echo "stub current failed" >&2
       exit "$current_rc"
     fi
-    printf '%s' "$current_out"
+    if [[ "$current_out" != "$cur_trimmed" ]]; then
+      printf '  {"version":"%s"} \n' "$cur_trimmed"
+    else
+      printf '{"version":"%s"}\n' "$cur_trimmed"
+    fi
     exit 0
   elif [[ "\$cmd" == "next" ]]; then
     if [[ "$next_rc" -ne 0 ]]; then
       echo "stub next failed" >&2
       exit "$next_rc"
     fi
-    printf '%s' "$next_stable_out"
+    if [[ "$cur_trimmed" == "$next_trimmed" ]]; then
+      printf '{"current":"%s","next":"%s","bump":null}\n' "$cur_trimmed" "$next_trimmed"
+    else
+      printf '{"current":"%s","next":"%s","bump":"patch"}\n' "$cur_trimmed" "$next_trimmed"
+    fi
+    exit 0
+  elif [[ "\$cmd" == "tag" ]]; then
+    if [[ "$next_rc" -ne 0 ]]; then
+      echo "stub tag failed" >&2
+      exit "$next_rc"
+    fi
+    if [[ -n "\$(git -C "\$repo_dir" status --porcelain)" ]]; then
+      echo "error: working tree has uncommitted changes" >&2
+      exit 4
+    fi
+    if [[ "$cur_trimmed" == "$next_trimmed" ]]; then
+      echo "error: no releasable bump found" >&2
+      exit 5
+    fi
+    full_tag="\${prefix}${next_trimmed}"
+    if git -C "\$repo_dir" rev-parse -q --verify "refs/tags/\${full_tag}" >/dev/null 2>&1; then
+      echo "error: tag \${full_tag} already exists" >&2
+      exit 6
+    fi
+    git -C "\$repo_dir" tag -a "\${full_tag}" -m "Release \${full_tag}"
+    printf '{"tag":"%s","version":"%s","dry_run":false,"kind":"annotated"}\n' "\${full_tag}" "$next_trimmed"
     exit 0
   fi
   echo "unexpected rust command: \$cmd" >&2
@@ -236,20 +290,20 @@ echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q 'No Changes' || { echo "$out"; exit 1; }
 
-echo "[acceptance] Case 3: Ahead state (next != current), whitespace trimming, Rust plain-text CLI, and legacy PSanetra stable=false parity"
+echo "[acceptance] Case 3: Ahead state (next != current), JSON stdout whitespace tolerance, Rust --json CLI, and legacy PSanetra stable=false parity"
 : >"$LOG_FILE"
 write_stub_binary "$STUB_BIN" $'  1.2.3 \n' "1.2.4" "1.2.4-rc.1" 0 0 "$LOG_FILE"
 out="$(run_gradle "$CONSUMER_DIR" printVersion semver nextSemver)"
 echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
-grep -q "current --repo $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
-grep -q "next --repo $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
+grep -q "current --repo $CONSUMER_DIR --json" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
+grep -q "next --repo $CONSUMER_DIR --json" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
 
 # stable=false is accepted as a no-op for boxheed/git-semver
 : >"$LOG_FILE"
 out="$(run_gradle "$CONSUMER_DIR" nextSemver -PqaStable=false)"
 echo "$out" | grep -q '1\.2\.4' || { echo "$out"; exit 1; }
-grep -q "next --repo $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
+grep -q "next --repo $CONSUMER_DIR --json" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
 
 # Explicit PSanetra/git-semver retains legacy CLI flags
 LEGACY_STUB="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
@@ -308,8 +362,9 @@ if run_gradle "$CONSUMER_DIR" semver >/dev/null 2>&1; then
   echo "[acceptance] FAIL: semver should fail when binary exits non-zero" >&2
   exit 1
 fi
+# In Rust/default mode, computedVersion invokes only next --json, so current failing does not break computedVersion
 out="$(run_gradle "$CONSUMER_DIR" printVersion)"
-echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
+echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
 
 write_stub_binary "$STUB_BIN" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 3 "$LOG_FILE"
 if run_gradle "$CONSUMER_DIR" nextSemver >/dev/null 2>&1; then
@@ -317,7 +372,18 @@ if run_gradle "$CONSUMER_DIR" nextSemver >/dev/null 2>&1; then
   exit 1
 fi
 out="$(run_gradle "$CONSUMER_DIR" printVersion)"
+echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
+
+# Legacy PSanetra/git-semver returns LATEST-FAILED when latest fails, and falls back to currentVersion when next fails
+LEGACY_STUB="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+write_stub_binary "$LEGACY_STUB" "1.2.3" "1.2.4" "1.2.4-rc.1" 2 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=PSanetra/git-semver)"
+echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
+
+write_stub_binary "$LEGACY_STUB" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 3 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=PSanetra/git-semver)"
 echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
+rm -f "$LEGACY_STUB" "${LEGACY_STUB}.meta.json"
 
 echo "[acceptance] Case 8: Expired TTL cache triggers download failure offline and INSTALL-FAILED sentinel (adversarial)"
 touch -d '48 hours ago' "$STUB_BIN"

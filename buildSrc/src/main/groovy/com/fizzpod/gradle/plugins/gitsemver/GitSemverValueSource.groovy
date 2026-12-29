@@ -80,30 +80,31 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
     context.stable = params.getStable().getOrElse(true)
     context.apiBaseUrl = params.getApiBaseUrl().getOrNull()
 
-    // Get Current Version
-    def currentMode = GitSemverReleaseTarget.isLegacyRepository(context.repository as String) ? 'latest' : 'current'
-    def currentVersion = runGitSemver(getExecOperations(), context, currentMode)
+    boolean legacy = GitSemverReleaseTarget.isLegacyRepository(context.repository as String)
+    String suffix = params.getSnapshotSuffix().getOrElse('-SNAPSHOT')
+    if (!legacy) {
+      GitSemverJsonParser.NextResult nextResult = runGitSemverNextStructured(getExecOperations(), context)
+      if (nextResult == null) {
+        return '0.0.0-LATEST-FAILED'
+      }
+      boolean hasChanges = checkGitStatus(projectDir)
+      boolean snapshot = hasChanges || (nextResult.bump != null) || !nextResult.next.equals(nextResult.current)
+      return snapshot ? nextResult.next + suffix : nextResult.next
+    }
+
+    // Legacy PSanetra/git-semver two-call flow
+    def currentVersion = runGitSemver(getExecOperations(), context, 'latest')
     if (currentVersion == null) {
       return '0.0.0-LATEST-FAILED'
     }
 
-    // Get Next Version
     def nextVersion = runGitSemver(getExecOperations(), context, 'next')
     if (nextVersion == null) {
       nextVersion = currentVersion // Fallback
     }
 
-    // Check Git Status
     def hasChanges = checkGitStatus(projectDir)
-
-    def snapshot = false
-    if (hasChanges) {
-      snapshot = true
-    } else if (!nextVersion.equals(currentVersion)) {
-      snapshot = true
-    }
-
-    def suffix = params.getSnapshotSuffix().getOrElse('-SNAPSHOT')
+    boolean snapshot = hasChanges || !nextVersion.equals(currentVersion)
     return snapshot ? nextVersion + suffix : nextVersion
   }
 
@@ -122,6 +123,16 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
       return GitSemverInstallation.install(repo, arch, os, version, location, apiBaseUrl, ttl <= 0L)
     } catch (Exception e) {
       Loggy.error('{}', e.message ?: 'Unable to install git-semver')
+      return null
+    }
+  }
+
+  private GitSemverJsonParser.NextResult runGitSemverNextStructured(ExecOperations execOperations, Map context) {
+    context.mode = 'next'
+    try {
+      return GitSemverNextVersionTask.runStructured(execOperations, context)
+    } catch (Exception e) {
+      Loggy.error('{}', e.message ?: 'Unable to run git-semver')
       return null
     }
   }
