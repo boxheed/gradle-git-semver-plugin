@@ -2,7 +2,7 @@
 title: >-
     Offline Characterization and Parity Testing
 category: concepts
-tags: [testing, testkit, spock, offline, configuration-cache, rust-semver, json-contract, wo-001, wo-002, wo-003, wo-004]
+tags: [testing, testkit, spock, offline, configuration-cache, rust-semver, json-contract, parallel-qa, wo-001, wo-002, wo-003, wo-004]
 relationships:
   - target: "[[concepts/binary-resolution-and-caching]]"
     type: related_to
@@ -26,18 +26,19 @@ sources:
   - "repo:boxheed/gradle-git-semver-plugin#docs/work-orders/WO-004-semver-json-contract.md"
   - "repo:boxheed/gradle-git-semver-plugin#docs/adrs/ADR-003-rust-git-semver-json-cli-contract.md"
   - "repo:boxheed/gradle-git-semver-plugin@d3f4b439c138ad55a08d9fbb368777618c8f2b6a"
+  - "repo:boxheed/gradle-git-semver-plugin@6bbcb91868d09574196854cc0e16c781a5632a7a"
 summary: >-
-    Zero-network Spock unit, Gradle TestKit functional (overrides, Rust --json / legacy CLI, configuration-cache), and black-box acceptance test architecture built across WO-001 through WO-004.
+    Zero-network Spock unit, Gradle TestKit functional, and parallel slot-isolated black-box acceptance test architecture (scripts/run-acceptance.sh) built across WO-001 through WO-004.
 provenance:
-  extracted: 0.94
-  inferred: 0.06
+  extracted: 0.95
+  inferred: 0.05
   ambiguous: 0.0
 base_confidence: 0.54
 lifecycle: draft
 lifecycle_changed: 2026-12-29
 tier: supporting
 created: 2026-12-28T20:25:00Z
-updated: 2026-12-29T17:33:56Z
+updated: 2026-12-29T19:18:00Z
 ---
 
 # Offline Characterization and Parity Testing
@@ -68,14 +69,25 @@ WO-001 through WO-004 built a deterministic, 100%-offline test suite covering HT
 - **Gradle TestKit (`GitSemverFunctionalSpec` & `GitSemverOverridesAndCacheFunctionalSpec`):**
   - `GitSemverFunctionalSpec` verifies `semver`, `nextSemver` (`--json` invocation, `@Internal` properties, and `stable = false` no-op vs legacy `PSanetra/git-semver` `--stable=false`), `gitStatus`, `tagSemver` (`tag --repo --prefix --json` delegation, custom/empty prefixes, annotated tag creation, and dirty-tree/guardrail failures), `computedVersion` wiring, and failure reporting using `sharedTestKitDir`.
   - `GitSemverOverridesAndCacheFunctionalSpec` verifies `DSL > -P > env > default` override precedence, offline `gitSemver.binary` execution (under `--json` contract) and adversarial invalid paths, Rust `.tar.gz`/`.zip` + `SHA256SUMS` caching, source-scoped cross-repo isolation, `.meta.json` integrity, legacy flat-cache non-execution/file preservation, and `--configuration-cache` reuse and invalidation on `repository`, `version`, `binary`, and `apiBaseUrl` changes.
-- **Black-Box Acceptance (`tests/acceptance/`):**
-  - `wo001_verify_and_offline_suite.sh` runs `./scripts/verify.sh`, inspects JUnit XML reports for the 6 core specs (`failures=0`, `errors=0`, `skipped=0`), re-runs `./gradlew test --offline` with external proxies blackholed to `127.0.0.1:1`, and validates `docs/architecture/legacy-binary-cache-audit.md`.
-  - `wo001_plugin_parity_blackbox.sh` tests a standalone consumer project via `includeBuild` with `boxheed/git-semver` defaults (`current --repo --json` / `next --repo --json` / `tag --repo --prefix --json`, `stable=false` no-op), explicit `PSanetra/git-semver` legacy CLI fallback, TTL newest-mtime selection, and source/pinned isolation.
-  - `wo002_source_cache_and_migration.sh` tests source-scoped layout, `.meta.json`, legacy flat-cache preservation, override precedence, and `--configuration-cache` against a localhost mock server (using `--json` Rust stubs and passing explicit `PSanetra/git-semver` where testing legacy `.tgz` releases).
-  - `wo003_rust_semver_blackbox.sh` publishes the plugin to a temporary Maven repo, verifies `README.md` documentation, and exercises 7 black-box cases against a localhost Rust/legacy mock GitHub server (with external proxies blackholed): default `boxheed/git-semver` resolution/metadata/`RELEASE_NOTES.md` cleanup and `--json` Rust CLI, `SHA256SUMS` failure and path-traversal rejection, `psanetra__git-semver` + flat-cache isolation, explicit `PSanetra/git-semver` fallback, local `gitSemver.binary` Rust `--json` CLI invocation, and Gradle 9.9.4 `--configuration-cache` reuse and invalidation across Rust/legacy overrides.
-  - `wo004_semver_json_contract.sh` (Cases 0–6) verifies preserved DSL/task surface, `semver`/`nextSemver` `--json` schemas (`major`/`minor`/`patch`/`null` bump, extra fields, `stable=false` no-op), single-call `computedVersion` (verifying `current` is never invoked) and snapshot rules, `tagSemver` delegation (`v`/custom/empty prefixes, annotated tag object type, dirty-tree/no-bump/duplicate-tag guardrail failures), strict JSON error rejection without plain-text fallback, explicit `PSanetra/git-semver` parity (plain-text, 2-call fallback, lightweight tag), and `--configuration-cache` reuse/invalidation.
+- **Black-Box Acceptance (`tests/acceptance/` via `./scripts/run-acceptance.sh`):**
+  - `wo001_verify_and_offline_suite.sh` runs `./scripts/verify.sh`, inspects JUnit XML reports for the 6 core specs (`failures=0`, `errors=0`, `skipped=0`), re-runs `./gradlew test --offline` with external proxies blackholed to `127.0.0.1:1`, and validates `docs/architecture/legacy-binary-cache-audit.md` (acquiring `qa_with_base_gradle_slot` to run concurrently with consumer scripts).
+  - `wo001_plugin_parity_blackbox.sh` tests standalone consumer projects in parallel across Cases 1–9: Case 1 verifies `includeBuild` defaults (`boxheed/git-semver`), while Cases 2–9 consume the pre-published read-only temp Maven repo to test `current --repo --json` / `next --repo --json` / `tag --repo --prefix --json`, `stable=false` no-op, explicit `PSanetra/git-semver` legacy CLI fallback, TTL newest-mtime selection, and source/pinned isolation.
+  - `wo002_source_cache_and_migration.sh` runs Cases 1–7 in parallel (source-scoped layout, `.meta.json`, route-scoped `/scope/<id>/...` cache-hit assertions, independent prerelease/sidecar checks, tamper/corrupt recovery, legacy flat-cache preservation, override precedence, and pinned-home `--configuration-cache`) against a localhost `ThreadingHTTPServer`.
+  - `wo003_rust_semver_blackbox.sh` verifies `README.md` documentation and executes 26 parallel cases against a localhost Rust/legacy mock GitHub server (external proxies blackholed): default `boxheed/git-semver` resolution/metadata/`RELEASE_NOTES.md` cleanup and `--json` Rust CLI, 5 target-triple/alias/`.zip` installs, `installAllSemvers`, 16 `SHA256SUMS`/path-traversal/platform failure checks, `psanetra__git-semver` + flat-cache isolation, explicit `PSanetra/git-semver` fallback, local `gitSemver.binary` Rust `--json` CLI invocation, and Gradle 9.9.4 `--configuration-cache` reuse and invalidation.
+  - `wo004_semver_json_contract.sh` executes 20 parallel cases (Cases 0–6, including Case 4's 12 malformed JSON payloads × 4 assertions each): preserved DSL/task surface, `semver`/`nextSemver` `--json` schemas (`major`/`minor`/`patch`/`null` bump, extra fields, `stable=false` no-op), single-call `computedVersion` (verifying `current` is never invoked) and snapshot rules, `tagSemver` delegation (`v`/custom/empty prefixes, annotated tag object type, dirty-tree/no-bump/duplicate-tag guardrail failures), strict JSON error rejection without plain-text fallback, explicit `PSanetra/git-semver` parity (plain-text, 2-call fallback, lightweight tag), and `--configuration-cache` reuse/invalidation.
+
+## Parallel Isolated Acceptance Harness (`scripts/run-acceptance.sh` & `tests/acceptance/lib/`)
+
+To cut full acceptance suite wall time from ~75–83 minutes to ~10m 42s (642s at `QA_MAX_JOBS=6`) without weakening `--no-daemon` or `/tmp` folder isolation, the acceptance harness enforces four architectural invariants:
+
+- **Global Blocking FIFO Slot Pool (`tests/acceptance/lib/parallel.sh`):** `qa_pool_init` initializes a kernel-blocking FIFO (`$QA_POOL_DIR/slots.fifo`) seeded with `1..QA_MAX_JOBS` (default `clamp(nproc / 2, 2, 6)`, overridable via `QA_MAX_JOBS`). Both top-level scripts launched by `scripts/run-acceptance.sh` and inner parallel cases (`qa_batch_submit` / `qa_batch_wait`, bounded to `QA_MAX_JOBS` single-subshell workers per script) acquire a slot only while running Gradle (`qa_with_slot`). Blocking in the kernel avoids polling fork storms, prevents nested `N × M` process explosions, and keeps peak usage well within the container's `--pids-limit=2048` and 13 GiB RAM budget. ^[extracted]
+- **Slot-Isolated `GRADLE_USER_HOME` & Read-Only Dependency Cache:** Each worker slot `1..QA_MAX_JOBS` gets its own lightweight `GRADLE_USER_HOME` (`gradle-home-slot-N`, ~1.2 MB) symlinking `wrapper/` and `jdks/` from `$QA_BASE_GRADLE_USER_HOME` and pointing `GRADLE_RO_DEP_CACHE` at `$QA_BASE_GRADLE_USER_HOME/caches`. Consumer builds run via `qa_run_gradle` with `--offline --no-daemon --max-workers=1` and `-Xms128m -Xmx512m`, eliminating `GRADLE_USER_HOME` cache lock contention. Full plugin/TestKit/`includeBuild` runs (`wo001_verify_and_offline_suite.sh`, `wo001_plugin_parity_blackbox.sh` Case 1) use `qa_with_base_gradle_slot` (`base-guh.lock`) to reuse `$QA_BASE_GRADLE_USER_HOME` (and its pre-generated `gradle-api-9.9.4.jar`) exclusively.
+- **Single Upfront Read-Only Plugin Publish (`tests/acceptance/lib/common.sh`):** `scripts/run-acceptance.sh` copies the repository and runs `publishToMavenLocal` once into `$RUN_TMP/m2`, locks it read-only (`chmod -R a-w`), and exports `QA_SHARED_M2_REPO` / `QA_SHARED_GRADLEW`. Individual scripts call `qa_ensure_published_plugin`, reusing the shared artifact during suite runs and automatically falling back to a private `$TMP_DIR/m2` publish when executed standalone.
+- **Parallel-Safe Case Authoring Rules:** New acceptance scripts must source `tests/acceptance/lib/common.sh` and clone a clean consumer Git template per case (`qa_clone_dir`) so Gradle project locks (`.gradle/`), stub binaries, and caches never collide. Stub scripts should log to per-case `${QA_CLI_LOG:-}` instead of a single shared path; HTTP-absence assertions against a shared `ThreadingHTTPServer` should use route-scoped URL prefixes (`/scope/<case>/...`); and multi-call `--configuration-cache` sequences must set `QA_PINNED_GRADLE_USER_HOME` to a private per-case Gradle home (via `qa_init_slot_gradle_home`) because Gradle hashes `GRADLE_USER_HOME` into the configuration-cache key.
 
 ## History
+
+- Acceptance scripts previously ran sequentially via `for t in tests/acceptance/*.sh; do bash "$t"; done`, with each of `wo002`/`wo003`/`wo004` publishing the plugin separately, `wo001_plugin_parity_blackbox.sh` re-evaluating `includeBuild` on all 22 calls, and inner cases sharing a single `$CONSUMER_DIR` and log file, causing ~175 sequential cold JVMs (~75–83 min per QA pass) (valid through 2026-12-29, parallelized in `6bbcb91` on 2026-12-29).
 
 - Rust-mode stubs in `OfflineTestSupport` and acceptance scripts (`wo001`, `wo002`, `wo003`) emitted plain-text stdout without `--json` and `tagSemver` created lightweight tags via `git tag` prior to WO-004 (valid 2026-12-29, updated in WO-004 on 2026-12-29).
 - `OfflineTestSupport.installStubBinary` and `wo001_plugin_parity_blackbox.sh` defaulted to `PSanetra/git-semver` (`v6.10.0`, `latest -w` / `next --stable=` CLI) prior to WO-003 (valid 2026-12-29, updated in WO-003 on 2026-12-29).
@@ -87,5 +99,6 @@ WO-001 through WO-004 built a deterministic, 100%-offline test suite covering HT
 - `buildSrc/src/test/groovy/com/fizzpod/gradle/plugins/gitsemver/OfflineTestSupport.groovy` and `StubBinaryFactory.groovy` — offline HTTP server, `.tar.gz`/`.zip`/`SHA256SUMS`/traversal helpers, Rust `--json` / legacy stub installers, and Git repo helpers
 - `buildSrc/src/test/groovy/com/fizzpod/gradle/plugins/gitsemver/GitSemverJsonParserSpec.groovy`, `GitSemverJsonTasksSpec.groovy`, `GitSemverRustInstallationSpec.groovy`, `Sha256SumsVerifierSpec.groovy`, `GitHubClientSpec.groovy`, `OsSpec.groovy`, `GitSemverPluginSpec.groovy`, and `GitSemverValueSourceSpec.groovy` — unit specs
 - `buildSrc/src/test/groovy/com/fizzpod/gradle/plugins/gitsemver/GitSemverFunctionalSpec.groovy` and `GitSemverOverridesAndCacheFunctionalSpec.groovy` — Gradle TestKit end-to-end specs
+- `scripts/run-acceptance.sh`, `tests/acceptance/lib/parallel.sh`, and `tests/acceptance/lib/common.sh` — parallel acceptance runner, blocking FIFO slot pool, slot-isolated `GRADLE_USER_HOME`, and shared read-only plugin publish helpers
 - `tests/acceptance/wo001_verify_and_offline_suite.sh`, `wo001_plugin_parity_blackbox.sh`, `wo002_source_cache_and_migration.sh`, `wo003_rust_semver_blackbox.sh`, and `wo004_semver_json_contract.sh` — black-box acceptance suite
 - `docs/work-orders/WO-004-semver-json-contract.md`, `docs/work-orders/WO-003-retarget-rust-semver.md`, and `docs/work-orders/WO-002-cache-source-migration.md` — testing and acceptance criteria
