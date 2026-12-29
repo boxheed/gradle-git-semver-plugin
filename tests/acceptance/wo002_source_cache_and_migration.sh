@@ -53,7 +53,15 @@ chmod -R u+rwX "$PLUGIN_REPO"
 echo "[acceptance] Publishing plugin under test to temporary Maven repo $M2_REPO"
 cat >"$TMP_DIR/publish-stub.sh" <<'EOF'
 #!/usr/bin/env bash
-printf '9.9.9-qa'
+if [[ "${1:-}" == "current" ]]; then
+  printf '{"version":"9.9.9-qa"}\n'
+elif [[ "${1:-}" == "next" ]]; then
+  printf '{"current":"9.9.9-qa","next":"9.9.9-qa","bump":null}\n'
+elif [[ "${1:-}" == "tag" ]]; then
+  printf '{"tag":"v9.9.9-qa","version":"9.9.9-qa","dry_run":false,"kind":"annotated"}\n'
+else
+  printf '9.9.9-qa'
+fi
 EOF
 chmod +x "$TMP_DIR/publish-stub.sh"
 (
@@ -170,7 +178,15 @@ def make_tgz(latest_out, next_out):
     script = (
         "#!/usr/bin/env bash\n"
         "cmd=\"${1:-}\"\n"
-        "if [[ \"$cmd\" == \"latest\" || \"$cmd\" == \"current\" ]]; then\n"
+        "if [[ \"$*\" == *\"--json\"* ]]; then\n"
+        "  if [[ \"$cmd\" == \"current\" ]]; then\n"
+        f"    printf '{{\"version\":\"%s\"}}\\n' '{latest_out}'\n"
+        "  elif [[ \"$cmd\" == \"next\" ]]; then\n"
+        f"    printf '{{\"current\":\"%s\",\"next\":\"%s\",\"bump\":null}}\\n' '{latest_out}' '{next_out}'\n"
+        "  else\n"
+        "    exit 9\n"
+        "  fi\n"
+        "elif [[ \"$cmd\" == \"latest\" || \"$cmd\" == \"current\" ]]; then\n"
         f"  printf '%s' '{latest_out}'\n"
         "elif [[ \"$cmd\" == \"next\" ]]; then\n"
         f"  printf '%s' '{next_out}'\n"
@@ -523,15 +539,15 @@ LOCAL_BIN_C="$CONSUMER_DIR/tools/local-bin-c"
 mkdir -p "$CONSUMER_DIR/tools"
 cat >"$LOCAL_BIN_A" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '10.1.0'; else printf '10.1.1'; fi
+if [[ "${1:-}" == "current" ]]; then printf '{"version":"10.1.0"}\n'; else printf '{"current":"10.1.0","next":"10.1.1","bump":"patch"}\n'; fi
 EOF
 cat >"$LOCAL_BIN_B" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '20.2.0'; else printf '20.2.1'; fi
+if [[ "${1:-}" == "current" ]]; then printf '{"version":"20.2.0"}\n'; else printf '{"current":"20.2.0","next":"20.2.1","bump":"patch"}\n'; fi
 EOF
 cat >"$LOCAL_BIN_C" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '30.3.0'; else printf '30.3.1'; fi
+if [[ "${1:-}" == "current" ]]; then printf '{"version":"30.3.0"}\n'; else printf '{"current":"30.3.0","next":"30.3.1","bump":"patch"}\n'; fi
 EOF
 chmod +x "$LOCAL_BIN_A" "$LOCAL_BIN_B" "$LOCAL_BIN_C"
 
@@ -562,7 +578,25 @@ echo "$out" | grep -q '^COMPUTED_VERSION=30\.3\.1-SNAPSHOT$' || { echo "$out"; e
 # Verify tagSemver works with local binary offline
 cat >"$LOCAL_BIN_A" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '1.2.3'; else printf '1.2.4'; fi
+cmd="${1:-}"; shift || true
+repo_dir=""; prefix=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo) repo_dir="${2:-}"; shift 2 ;;
+    --prefix) prefix="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ "$cmd" == "current" ]]; then
+  printf '{"version":"1.2.3"}\n'
+elif [[ "$cmd" == "next" ]]; then
+  printf '{"current":"1.2.3","next":"1.2.4","bump":"patch"}\n'
+elif [[ "$cmd" == "tag" ]]; then
+  git -C "$repo_dir" tag -a "${prefix}1.2.4" -m "Release ${prefix}1.2.4"
+  printf '{"tag":"%s1.2.4","version":"1.2.4","dry_run":false,"kind":"annotated"}\n' "$prefix"
+else
+  exit 9
+fi
 EOF
 run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/local-bin-a" >/dev/null
 git -C "$CONSUMER_DIR" rev-parse -q --verify refs/tags/v1.2.4 >/dev/null || {
@@ -613,8 +647,8 @@ CC_LOC="$TMP_DIR/cc-loc"
 # Seed two repositories in CC_LOC via mock server first, plus two local binaries
 CC_BIN_1="$TMP_DIR/cc-bin-1"
 CC_BIN_2="$TMP_DIR/cc-bin-2"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf "1.0.0"; else printf "1.0.0"; fi\n' >"$CC_BIN_1"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf "2.0.0"; else printf "2.0.0"; fi\n' >"$CC_BIN_2"
+printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"1.0.0"}'\''; else printf '\''{"current":"1.0.0","next":"1.0.0","bump":null}'\''; fi\n' >"$CC_BIN_1"
+printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"2.0.0"}'\''; else printf '\''{"current":"2.0.0","next":"2.0.0","bump":null}'\''; fi\n' >"$CC_BIN_2"
 chmod +x "$CC_BIN_1" "$CC_BIN_2"
 
 out1="$(run_gradle "$CC_DIR" printVersion semver --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.version="v6.10.0")"
