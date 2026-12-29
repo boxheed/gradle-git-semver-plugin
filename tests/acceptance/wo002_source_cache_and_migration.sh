@@ -170,7 +170,7 @@ def make_tgz(latest_out, next_out):
     script = (
         "#!/usr/bin/env bash\n"
         "cmd=\"${1:-}\"\n"
-        "if [[ \"$cmd\" == \"latest\" ]]; then\n"
+        "if [[ \"$cmd\" == \"latest\" || \"$cmd\" == \"current\" ]]; then\n"
         f"  printf '%s' '{latest_out}'\n"
         "elif [[ \"$cmd\" == \"next\" ]]; then\n"
         f"  printf '%s' '{next_out}'\n"
@@ -330,7 +330,7 @@ git -C "$CONSUMER_DIR" tag v1.2.3
 
 echo "[acceptance] Case 1: Defaults and task registration"
 out="$(run_gradle "$CONSUMER_DIR" printVersion verifyTasks)"
-echo "$out" | grep -q '^EXT_REPO=PSanetra/git-semver$' || { echo "$out"; exit 1; }
+echo "$out" | grep -q '^EXT_REPO=boxheed/git-semver$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q '^EXT_VER=latest$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q '^EXT_LOC=.git-semver$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q '^EXT_BIN=null$' || { echo "$out"; exit 1; }
@@ -341,7 +341,7 @@ echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$ou
 echo "[acceptance] Case 2: Source-scoped install, .meta.json schema, archive cleanup, URL normalization, and cross-repo isolation"
 LOC_MAIN="$TMP_DIR/loc-main"
 : >"$MOCK_LOG"
-out="$(run_gradle "$CONSUMER_DIR" installSemver semver -PgitSemver.location="$LOC_MAIN" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+out="$(run_gradle "$CONSUMER_DIR" installSemver semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.apiBaseUrl="$MOCK_URL")"
 echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 
 PSANETRA_BIN="$LOC_MAIN/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
@@ -398,7 +398,7 @@ out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN" -PgitS
 echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 
 echo "[acceptance] Case 3: Prerelease pinned tag, pinned miss isolation, and sidecar file rejection"
-out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v1.0.0-rc.1 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v1.0.0-rc.1 -PgitSemver.apiBaseUrl="$MOCK_URL")"
 echo "$out" | grep -q '2\.0\.0-rc\.1' || { echo "$out"; exit 1; }
 RC1_META="$LOC_MAIN/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v1.0.0-rc.1_${OS_ID}_${ARCH_ID}.meta.json"
 python3 - "$RC1_META" <<'PY'
@@ -410,7 +410,7 @@ assert m["assetDigest"] is None, m
 PY
 
 # Uncached pinned version offline must NOT fall back to v6.10.0 or v1.0.0-rc.1
-if run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.9.0 >/dev/null 2>&1; then
+if run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.9.0 >/dev/null 2>&1; then
   echo "[acceptance] FAIL: Uncached pinned version v6.9.0 unexpectedly succeeded offline" >&2
   exit 1
 fi
@@ -422,7 +422,7 @@ printf 'deadbeef\n' >"$SIDECAR_DIR/git-semver_v9.9.9_${OS_ID}_${ARCH_ID}.sha256"
 printf 'garbage\n' >"$SIDECAR_DIR/tmp_partial.tgz"
 chmod +x "$SIDECAR_DIR/zzz_newer.meta.json" "$SIDECAR_DIR/git-semver_v9.9.9_${OS_ID}_${ARCH_ID}.sha256" "$SIDECAR_DIR/tmp_partial.tgz"
 touch -d '+5 minutes' "$SIDECAR_DIR/zzz_newer.meta.json" "$SIDECAR_DIR/git-semver_v9.9.9_${OS_ID}_${ARCH_ID}.sha256" "$SIDECAR_DIR/tmp_partial.tgz"
-out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN")"
+out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN")"
 if ! echo "$out" | grep -qE '1\.2\.3|2\.0\.0-rc\.1'; then
   echo "[acceptance] FAIL: Expected valid cached binary output, got:" >&2
   echo "$out" >&2
@@ -461,24 +461,24 @@ grep -q '502' "$TMP_DIR/html_err.log" || {
 # Tamper with cached binary on disk -> offline fails & computedVersion returns INSTALL-FAILED; online re-fetches cleanly
 printf '#!/usr/bin/env bash\necho TAMPERED\n' >"$PSANETRA_BIN"
 chmod +x "$PSANETRA_BIN"
-if out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 2>&1)"; then
+if out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 2>&1)"; then
   echo "$out"
   echo "[acceptance] FAIL: Tampered binary should NOT execute offline" >&2
   exit 1
 fi
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0)"
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0)"
 echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
 
-out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
 echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 
 # Corrupt .meta.json -> offline fails, online re-fetches cleanly
 printf '{broken-json' >"$PSANETRA_META"
-if run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 >/dev/null 2>&1; then
+if run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 >/dev/null 2>&1; then
   echo "[acceptance] FAIL: Corrupt .meta.json should NOT allow execution offline" >&2
   exit 1
 fi
-out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
+out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MAIN" -PgitSemver.version=v6.10.0 -PgitSemver.apiBaseUrl="$MOCK_URL")"
 echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 
 echo "[acceptance] Case 5: Legacy flat-cache migration warning, non-execution, and unrelated file preservation"
@@ -495,7 +495,7 @@ printf 'Keep license\n' >"$LOC_MIG/LICENSE"
 printf 'Keep readme\n' >"$LOC_MIG/README.md"
 printf 'Custom user note\n' >"$LOC_MIG/custom-user-file.txt"
 
-if out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MIG" 2>&1)"; then
+if out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MIG" 2>&1)"; then
   echo "$out"
   echo "[acceptance] FAIL: Legacy flat binary should not execute offline" >&2
   exit 1
@@ -503,10 +503,10 @@ fi
 echo "$out" | grep -qi 'legacy' || { echo "$out"; exit 1; }
 [[ ! -e "$TMP_DIR/legacy_executed" ]] || { echo "[acceptance] FAIL: Legacy binary was executed!" >&2; exit 1; }
 
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.location="$LOC_MIG")"
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MIG")"
 echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
 
-out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_MIG" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+out="$(run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$LOC_MIG" -PgitSemver.apiBaseUrl="$MOCK_URL")"
 echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
 echo "$out" | grep -qi 'ignoring legacy flat' || { echo "$out"; exit 1; }
 [[ ! -e "$TMP_DIR/legacy_executed" ]] || { echo "[acceptance] FAIL: Legacy binary was executed during online fallback!" >&2; exit 1; }
@@ -523,15 +523,15 @@ LOCAL_BIN_C="$CONSUMER_DIR/tools/local-bin-c"
 mkdir -p "$CONSUMER_DIR/tools"
 cat >"$LOCAL_BIN_A" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" ]]; then printf '10.1.0'; else printf '10.1.1'; fi
+if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '10.1.0'; else printf '10.1.1'; fi
 EOF
 cat >"$LOCAL_BIN_B" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" ]]; then printf '20.2.0'; else printf '20.2.1'; fi
+if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '20.2.0'; else printf '20.2.1'; fi
 EOF
 cat >"$LOCAL_BIN_C" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" ]]; then printf '30.3.0'; else printf '30.3.1'; fi
+if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '30.3.0'; else printf '30.3.1'; fi
 EOF
 chmod +x "$LOCAL_BIN_A" "$LOCAL_BIN_B" "$LOCAL_BIN_C"
 
@@ -562,7 +562,7 @@ echo "$out" | grep -q '^COMPUTED_VERSION=30\.3\.1-SNAPSHOT$' || { echo "$out"; e
 # Verify tagSemver works with local binary offline
 cat >"$LOCAL_BIN_A" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "latest" ]]; then printf '1.2.3'; else printf '1.2.4'; fi
+if [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf '1.2.3'; else printf '1.2.4'; fi
 EOF
 run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/local-bin-a" >/dev/null
 git -C "$CONSUMER_DIR" rev-parse -q --verify refs/tags/v1.2.4 >/dev/null || {
@@ -572,7 +572,7 @@ git -C "$CONSUMER_DIR" rev-parse -q --verify refs/tags/v1.2.4 >/dev/null || {
 
 # Verify apiBaseUrl -P and env var override end-to-end against /alt endpoint
 ALT_LOC="$TMP_DIR/loc-alt"
-out="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$ALT_LOC")"
+out="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" run_gradle "$CONSUMER_DIR" semver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.location="$ALT_LOC")"
 echo "$out" | grep -q '44\.0\.0' || { echo "$out"; exit 1; }
 
 # Adversarial invalid repository inputs
@@ -613,8 +613,8 @@ CC_LOC="$TMP_DIR/cc-loc"
 # Seed two repositories in CC_LOC via mock server first, plus two local binaries
 CC_BIN_1="$TMP_DIR/cc-bin-1"
 CC_BIN_2="$TMP_DIR/cc-bin-2"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "latest" ]]; then printf "1.0.0"; else printf "1.0.0"; fi\n' >"$CC_BIN_1"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "latest" ]]; then printf "2.0.0"; else printf "2.0.0"; fi\n' >"$CC_BIN_2"
+printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf "1.0.0"; else printf "1.0.0"; fi\n' >"$CC_BIN_1"
+printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "latest" || "${1:-}" == "current" ]]; then printf "2.0.0"; else printf "2.0.0"; fi\n' >"$CC_BIN_2"
 chmod +x "$CC_BIN_1" "$CC_BIN_2"
 
 out1="$(run_gradle "$CC_DIR" printVersion semver --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.version="v6.10.0")"

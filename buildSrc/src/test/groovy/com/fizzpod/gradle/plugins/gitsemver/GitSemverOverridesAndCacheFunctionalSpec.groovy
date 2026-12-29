@@ -207,10 +207,13 @@ tasks.register('printConfig') {
     File absCacheEnv = projectPath.resolveSibling("${projectPath.fileName}-abs-env-cache").toFile()
     OS.Family os = OS.getOs('current')
     OS.Arch arch = OS.getArch('current')
-    String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
-    String assetName = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
-    byte[] tgz = OfflineTestSupport.createTgzBytes(projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "6.10.0"; else printf "6.10.0"; fi\n')
-    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(assetName): tgz])
+    String target = OfflineTestSupport.rustTargetFor(os, arch)
+    String ext = os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'
+    String assetName = "git-semver-v0.2.0-${target}${ext}"
+    byte[] archive = OfflineTestSupport.createRustArchiveBytes(
+      projectPath, 'v0.2.0', target, ext, '#!/bin/sh\nprintf "0.2.0"\n'
+    )
+    server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', [(assetName): archive])
     writeBuildFile()
 
     when: 'configured via Gradle property'
@@ -220,7 +223,7 @@ tasks.register('printConfig') {
       'semver',
       'printConfig',
       "-PgitSemver.apiBaseUrl=${server.baseUrl}",
-      '-PgitSemver.version=v6.10.0',
+      '-PgitSemver.version=v0.2.0',
       "-PgitSemver.location=${absCacheProp.absolutePath}",
       '--console=plain'
     ).build()
@@ -228,15 +231,15 @@ tasks.register('printConfig') {
     then:
     propRes.task(':installSemver').outcome == TaskOutcome.SUCCESS
     propRes.task(':semver').outcome == TaskOutcome.SUCCESS
-    propRes.output.contains('PROJECT_VERSION=6.10.0')
-    GitSemverCache.binaryFile(absCacheProp, 'PSanetra/git-semver', 'v6.10.0', os, arch).exists()
+    propRes.output.contains('PROJECT_VERSION=0.2.0')
+    GitSemverCache.binaryFile(absCacheProp, 'boxheed/git-semver', 'v0.2.0', os, arch).exists()
     !new File(projectDir, absCacheProp.path.replaceFirst('^/', '')).exists()
 
     when: 'configured via environment variable'
     BuildResult envRes = runner(
       [
         GIT_SEMVER_API_BASE_URL: server.baseUrl,
-        GIT_SEMVER_VERSION: 'v6.10.0',
+        GIT_SEMVER_VERSION: 'v0.2.0',
         GIT_SEMVER_LOCATION: absCacheEnv.absolutePath
       ],
       'installSemver',
@@ -248,8 +251,8 @@ tasks.register('printConfig') {
     then:
     envRes.task(':installSemver').outcome == TaskOutcome.SUCCESS
     envRes.task(':semver').outcome == TaskOutcome.SUCCESS
-    envRes.output.contains('PROJECT_VERSION=6.10.0')
-    GitSemverCache.binaryFile(absCacheEnv, 'PSanetra/git-semver', 'v6.10.0', os, arch).exists()
+    envRes.output.contains('PROJECT_VERSION=0.2.0')
+    GitSemverCache.binaryFile(absCacheEnv, 'boxheed/git-semver', 'v0.2.0', os, arch).exists()
     !new File(projectDir, absCacheEnv.path.replaceFirst('^/', '')).exists()
 
     cleanup:
@@ -257,15 +260,21 @@ tasks.register('printConfig') {
     GitSemverCache.deleteRecursively(absCacheEnv?.toPath())
   }
 
-  def "multi-repo cache isolation and legacy flat cache migration work end-to-end via apiBaseUrl"() {
+  def "default boxheed/git-semver isolates against psanetra__git-semver and legacy flat cache while allowing PSanetra fallback"() {
     given:
     OS.Family os = OS.getOs('current')
     OS.Arch arch = OS.getArch('current')
+    String target = OfflineTestSupport.rustTargetFor(os, arch)
+    String ext = os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'
     String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
-    String assetA = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
-    String assetB = "git-semver_v2.0.0_${os.id}_${arch.id}.tgz"
-    byte[] tgzA = OfflineTestSupport.createTgzBytes(projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "6.10.0"; else printf "6.10.0"; fi\n')
-    byte[] tgzB = OfflineTestSupport.createTgzBytes(projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "2.0.0"; else printf "2.0.0"; fi\n')
+    String rustAsset = "git-semver-v0.2.0-${target}${ext}"
+    String legacyAsset = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
+    byte[] rustArchive = OfflineTestSupport.createRustArchiveBytes(
+      projectPath, 'v0.2.0', target, ext, '#!/bin/sh\nif [ "$1" = "current" ]; then printf "0.2.0"; else printf "0.2.0"; fi\n'
+    )
+    byte[] legacyArchive = OfflineTestSupport.createTgzBytes(
+      projectPath, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "6.10.0"; else printf "6.10.0"; fi\n'
+    )
 
     File legacyBin = OfflineTestSupport.installLegacyFlatStubBinary(projectDir, [latestOutput: '9.9.9', nextStableOutput: '9.9.9'])
     File userNote = new File(projectDir, '.git-semver/README.md')
@@ -281,20 +290,22 @@ tasks.register('printConfig') {
     userNote.exists()
     userNote.text == 'preserve me'
 
-    when: 'server provides PSanetra/git-semver and other-org/git-semver'
-    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(assetA): tgzA])
-    server.stubReleaseForAssets('other-org/git-semver', 'v2.0.0', 'v2.0.0', [(assetB): tgzB])
-    BuildResult resA = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.version=v6.10.0', '--console=plain').build()
-    BuildResult resB = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.repository=other-org/git-semver', '-PgitSemver.version=v2.0.0', '--console=plain').build()
+    when: 'server provides boxheed/git-semver (Rust + SHA256SUMS) and PSanetra/git-semver (legacy .tgz + digest)'
+    server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', [(rustAsset): rustArchive])
+    String legacyDigest = 'sha256:' + OfflineTestSupport.sha256Hex(legacyArchive)
+    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(legacyAsset): legacyArchive], [(legacyAsset): legacyDigest])
+    BuildResult legacyRes = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.repository=PSanetra/git-semver', '-PgitSemver.version=v6.10.0', '--console=plain').build()
+    BuildResult rustRes = runner([:], 'printConfig', "-PgitSemver.apiBaseUrl=${server.baseUrl}", '-PgitSemver.version=v0.2.0', '--console=plain').build()
 
     then:
-    resA.output.contains('PROJECT_VERSION=6.10.0')
-    resA.output.contains('Ignoring legacy flat git-semver cache file(s)')
-    resB.output.contains('PROJECT_VERSION=2.0.0')
+    legacyRes.output.contains('PROJECT_VERSION=6.10.0')
+    legacyRes.output.contains('Ignoring legacy flat git-semver cache file(s)')
+    rustRes.output.contains('CFG_REPO=boxheed/git-semver')
+    rustRes.output.contains('PROJECT_VERSION=0.2.0')
     legacyBin.exists()
     userNote.exists()
     GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'PSanetra/git-semver', 'v6.10.0', os, arch).exists()
-    GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'other-org/git-semver', 'v2.0.0', os, arch).exists()
+    GitSemverCache.binaryFile(new File(projectDir, '.git-semver'), 'boxheed/git-semver', 'v0.2.0', os, arch).exists()
   }
 
   def "configuration cache reuses unchanged builds and invalidates when overrides change"() {

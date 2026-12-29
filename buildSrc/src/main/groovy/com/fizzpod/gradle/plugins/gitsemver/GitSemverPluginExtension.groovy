@@ -13,7 +13,7 @@ import org.gradle.api.provider.ProviderFactory
 public abstract class GitSemverPluginExtension {
 
   public static final String DEFAULT_VERSION = '0.0.0'
-  public static final String DEFAULT_REPOSITORY = 'PSanetra/git-semver'
+  public static final String DEFAULT_REPOSITORY = 'boxheed/git-semver'
   public static final String DEFAULT_TOOL_VERSION = 'latest'
   public static final String DEFAULT_LOCATION = GitSemverInstallation.GITSEMVER_INSTALL_DIR
 

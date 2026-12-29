@@ -112,42 +112,71 @@ EOF
 
 write_stub_binary() {
   local path="$1"
-  local latest_out="$2"
+  local current_out="$2"
   local next_stable_out="$3"
   local next_unstable_out="$4"
-  local latest_rc="${5:-0}"
+  local current_rc="${5:-0}"
   local next_rc="${6:-0}"
   local log_file="$7"
-  local repo="${8:-PSanetra/git-semver}"
-  local source_key="${9:-psanetra__git-semver}"
-  local ver="${10:-v6.10.0}"
+  local repo="${8:-boxheed/git-semver}"
+  local source_key="${9:-boxheed__git-semver}"
+  local ver="${10:-v0.2.0}"
+  local cli_mode="${11:-rust}"
   mkdir -p "$(dirname "$path")"
   cat >"$path" <<EOF
 #!/usr/bin/env bash
 echo "\$0 \$*" >> "$log_file"
 cmd="\${1:-}"
 shift || true
-if [[ "\$cmd" == "latest" ]]; then
-  if [[ "$latest_rc" -ne 0 ]]; then
-    echo "stub latest failed" >&2
-    exit "$latest_rc"
-  fi
-  printf '%s' "$latest_out"
-  exit 0
-elif [[ "\$cmd" == "next" ]]; then
-  if [[ "$next_rc" -ne 0 ]]; then
-    echo "stub next failed" >&2
-    exit "$next_rc"
-  fi
-  if [[ "\$*" == *"--stable=false"* ]]; then
-    printf '%s' "$next_unstable_out"
-  else
+if [[ "$cli_mode" == "rust" ]]; then
+  for arg in "\$@"; do
+    case "\$arg" in
+      -w|--stable=*|--json)
+        echo "unexpected legacy/json flag in rust mode: \$arg" >&2
+        exit 8
+        ;;
+    esac
+  done
+  if [[ "\$cmd" == "current" ]]; then
+    if [[ "$current_rc" -ne 0 ]]; then
+      echo "stub current failed" >&2
+      exit "$current_rc"
+    fi
+    printf '%s' "$current_out"
+    exit 0
+  elif [[ "\$cmd" == "next" ]]; then
+    if [[ "$next_rc" -ne 0 ]]; then
+      echo "stub next failed" >&2
+      exit "$next_rc"
+    fi
     printf '%s' "$next_stable_out"
+    exit 0
   fi
-  exit 0
+  echo "unexpected rust command: \$cmd" >&2
+  exit 9
+else
+  if [[ "\$cmd" == "latest" ]]; then
+    if [[ "$current_rc" -ne 0 ]]; then
+      echo "stub latest failed" >&2
+      exit "$current_rc"
+    fi
+    printf '%s' "$current_out"
+    exit 0
+  elif [[ "\$cmd" == "next" ]]; then
+    if [[ "$next_rc" -ne 0 ]]; then
+      echo "stub next failed" >&2
+      exit "$next_rc"
+    fi
+    if [[ "\$*" == *"--stable=false"* ]]; then
+      printf '%s' "$next_unstable_out"
+    else
+      printf '%s' "$next_stable_out"
+    fi
+    exit 0
+  fi
+  echo "unexpected legacy command: \$cmd" >&2
+  exit 9
 fi
-echo "unexpected command: \$cmd" >&2
-exit 9
 EOF
   chmod +x "$path"
   python3 - "$path" "$repo" "$source_key" "$ver" "$OS_ID" "$ARCH_ID" <<'PY'
@@ -165,8 +194,8 @@ meta = {
     "binaryName": os.path.basename(path),
     "binarySha256": sha,
     "assetDigest": None,
-    "assetName": f"{os.path.basename(path)}.tgz",
-    "downloadUrl": f"https://example.invalid/{source_key}/{ver}.tgz",
+    "assetName": f"{os.path.basename(path)}.tar.gz",
+    "downloadUrl": f"https://example.invalid/{source_key}/{ver}.tar.gz",
     "installedAt": int(time.time() * 1000),
 }
 with open(path + ".meta.json", "w", encoding="utf-8") as fh:
@@ -190,12 +219,12 @@ git -C "$CONSUMER_DIR" commit -q -m "chore: initial commit"
 git -C "$CONSUMER_DIR" tag v1.2.3
 
 LOG_FILE="$TMP_DIR/stub-invocations.log"
-STUB_BIN="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+STUB_BIN="$CONSUMER_DIR/.git-semver/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}"
 
 echo "[acceptance] Case 1: Default extension properties"
 write_stub_binary "$STUB_BIN" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$LOG_FILE"
 out="$(run_gradle "$CONSUMER_DIR" printDefaults)"
-echo "$out" | grep -q 'DEFAULTS|repo=PSanetra/git-semver|ver=latest|loc=.git-semver|ttl=86400000|prefix=v|suffix=-SNAPSHOT|default=0.0.0|stable=true' || {
+echo "$out" | grep -q 'DEFAULTS|repo=boxheed/git-semver|ver=latest|loc=.git-semver|ttl=86400000|prefix=v|suffix=-SNAPSHOT|default=0.0.0|stable=true' || {
   echo "$out"
   echo "[acceptance] FAIL: Unexpected plugin extension defaults" >&2
   exit 1
@@ -207,18 +236,28 @@ echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q 'No Changes' || { echo "$out"; exit 1; }
 
-echo "[acceptance] Case 3: Ahead state (next != current) and whitespace trimming + stable=true/false parity"
+echo "[acceptance] Case 3: Ahead state (next != current), whitespace trimming, Rust plain-text CLI, and legacy PSanetra stable=false parity"
 : >"$LOG_FILE"
 write_stub_binary "$STUB_BIN" $'  1.2.3 \n' "1.2.4" "1.2.4-rc.1" 0 0 "$LOG_FILE"
 out="$(run_gradle "$CONSUMER_DIR" printVersion semver nextSemver)"
 echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
 echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
-grep -q "latest -w $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
-grep -q "next --stable=true -w $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
+grep -q "current --repo $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
+grep -q "next --repo $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
 
+# stable=false is accepted as a no-op for boxheed/git-semver
+: >"$LOG_FILE"
 out="$(run_gradle "$CONSUMER_DIR" nextSemver -PqaStable=false)"
+echo "$out" | grep -q '1\.2\.4' || { echo "$out"; exit 1; }
+grep -q "next --repo $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
+
+# Explicit PSanetra/git-semver retains legacy CLI flags
+LEGACY_STUB="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+write_stub_binary "$LEGACY_STUB" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
+out="$(run_gradle "$CONSUMER_DIR" nextSemver -PqaRepo=PSanetra/git-semver -PqaStable=false)"
 echo "$out" | grep -q '1\.2\.4-rc\.1' || { echo "$out"; exit 1; }
 grep -q "next --stable=false -w $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
+rm -f "$LEGACY_STUB" "${LEGACY_STUB}.meta.json"
 
 echo "[acceptance] Case 4: Dirty working tree forces snapshotSuffix (including custom suffix) and rejects tagSemver (adversarial)"
 write_stub_binary "$STUB_BIN" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$LOG_FILE"
@@ -250,16 +289,16 @@ if run_gradle "$CONSUMER_DIR" tagSemver -PqaPrefix=rel- >/dev/null 2>&1; then
 fi
 
 echo "[acceptance] Case 6: TTL newest-mtime selection for latest and source/pinned isolation (WO-002)"
-OLDER_BIN="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.9.0_${OS_ID}_${ARCH_ID}"
-write_stub_binary "$OLDER_BIN" "6.9.0" "6.9.0" "6.9.1-rc.1" 0 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.9.0"
-write_stub_binary "$STUB_BIN" "6.10.0" "6.10.0" "6.10.1-rc.1" 0 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0"
+OLDER_BIN="$CONSUMER_DIR/.git-semver/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.1.0_${OS_ID}_${ARCH_ID}"
+write_stub_binary "$OLDER_BIN" "0.1.0" "0.1.0" "0.1.1-rc.1" 0 0 "$LOG_FILE" "boxheed/git-semver" "boxheed__git-semver" "v0.1.0"
+write_stub_binary "$STUB_BIN" "0.2.0" "0.2.0" "0.2.1-rc.1" 0 0 "$LOG_FILE" "boxheed/git-semver" "boxheed__git-semver" "v0.2.0"
 touch -d '2 hours ago' "$OLDER_BIN"
 touch -d '10 minutes ago' "$STUB_BIN"
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaVersion=v6.9.0)"
-echo "$out" | grep -q '^COMPUTED_VERSION=6\.9\.0$' || { echo "$out"; exit 1; }
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaVersion=v0.1.0)"
+echo "$out" | grep -q '^COMPUTED_VERSION=0\.1\.0$' || { echo "$out"; exit 1; }
 out="$(run_gradle "$CONSUMER_DIR" printVersion)"
-echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.0$' || { echo "$out"; exit 1; }
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=custom/other-repo -PqaVersion=v6.9.0)"
+echo "$out" | grep -q '^COMPUTED_VERSION=0\.2\.0$' || { echo "$out"; exit 1; }
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=custom/other-repo -PqaVersion=v0.1.0)"
 echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
 rm -f "$OLDER_BIN" "${OLDER_BIN}.meta.json"
 

@@ -24,7 +24,6 @@ public class GitHubClient {
 
   private static final String GITHUB_MEDIA_TYPE = 'application/vnd.github+json'
   private static final Pattern SEGMENT_PATTERN = Pattern.compile('^[A-Za-z0-9._-]+$')
-  private static final List<String> NON_BINARY_SUFFIXES = ['.sha256', '.sha512', '.sig', '.asc', '.txt', '.json']
   private static final ThreadLocal<JsonSlurper> JSON_SLURPER = ThreadLocal.withInitial { new JsonSlurper() }
   private static final ConcurrentHashMap<String, Map<String, Object>> RELEASE_CACHE = new ConcurrentHashMap<>()
 
@@ -121,30 +120,28 @@ public class GitHubClient {
   }
 
   static def url = { x ->
-    def asset = GitHubClient.findAsset(x.release, x.params.os, x.params.arch)
+    Map<String, Object> selected = GitSemverReleaseTarget.selectAsset(x.release, x.params.os, x.params.arch)
+    def asset = selected?.asset
+    def sha256SumsAsset = GitSemverReleaseTarget.findSha256SumsAsset(x.release)
     x.asset = asset
     x.assetName = asset?.name
+    x.targetTriple = selected?.targetTriple
     def rawDigest = asset?.digest
     x.assetDigest = (rawDigest instanceof String && !rawDigest.trim().isEmpty()) ? rawDigest.trim() : null
     x.url = asset?.browser_download_url
+    x.sha256SumsAsset = sha256SumsAsset
+    x.sha256SumsUrl = sha256SumsAsset?.browser_download_url
+    def rawSumsDigest = sha256SumsAsset?.digest
+    x.sha256SumsDigest = (rawSumsDigest instanceof String && !rawSumsDigest.trim().isEmpty()) ? rawSumsDigest.trim() : null
     x.url ? x : null
   }
 
   static def findAsset(def release, OS.Family os, OS.Arch arch) {
-    if (release?.assets == null) {
-      return null
-    }
-    def matching = release.assets.findAll { asset ->
-      asset?.name && asset.name.contains(os.id) && asset.name.contains(arch.id)
-    }
-    if (!matching) {
-      return null
-    }
-    def preferred = matching.find { asset ->
-      String lower = asset.name.toLowerCase(Locale.ROOT)
-      !NON_BINARY_SUFFIXES.any { suffix -> lower.endsWith(suffix) }
-    }
-    return preferred ?: matching.first()
+    return GitSemverReleaseTarget.selectAsset(release, os, arch)?.asset
+  }
+
+  static def findSha256SumsAsset(def release) {
+    return GitSemverReleaseTarget.findSha256SumsAsset(release)
   }
 
   static def getUrl(def release, OS.Family os, OS.Arch arch) {

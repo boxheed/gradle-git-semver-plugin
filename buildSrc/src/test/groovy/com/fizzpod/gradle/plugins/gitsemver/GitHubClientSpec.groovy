@@ -220,4 +220,73 @@ class GitHubClientSpec extends Specification {
     then:
     server.requests.size() == 3
   }
+
+  @Unroll
+  def "resolve maps #os/#arch to Rust target triple '#expectedTriple' and extracts SHA256SUMS"() {
+    given:
+    String sumsDigest = 'sha256:' + ('f' * 64)
+    server.stubRustRelease(
+      'boxheed/git-semver',
+      'v0.2.0',
+      'v0.2.0',
+      [
+        'git-semver-v0.2.0-x86_64-unknown-linux-gnu.tar.gz': 'gnu'.bytes,
+        'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz': 'musl'.bytes,
+        'git-semver-v0.2.0-aarch64-unknown-linux-gnu.tar.gz': 'arm-gnu'.bytes,
+        'git-semver-v0.2.0-x86_64-apple-darwin.tar.gz': 'mac-x64'.bytes,
+        'git-semver-v0.2.0-aarch64-apple-darwin.tar.gz': 'mac-arm'.bytes,
+        'git-semver-v0.2.0-x86_64-pc-windows-msvc.tar.gz': 'win-tgz'.bytes,
+        'git-semver-v0.2.0-x86_64-pc-windows-msvc.zip': 'win-zip'.bytes,
+        'git-semver-v0.2.0-aarch64-pc-windows-msvc.zip': 'win-arm'.bytes
+      ],
+      [digestsByName: ['SHA256SUMS': sumsDigest]]
+    )
+
+    when:
+    def resolved = GitHubClient.resolve('boxheed/git-semver', arch, os, 'v0.2.0')
+
+    then:
+    resolved.assetName == expectedAsset
+    resolved.targetTriple == expectedTriple
+    resolved.sha256SumsUrl.endsWith('/SHA256SUMS')
+    resolved.sha256SumsDigest == sumsDigest
+
+    where:
+    os                | arch          | expectedTriple              | expectedAsset
+    OS.Family.LINUX   | OS.Arch.AMD64 | 'x86_64-unknown-linux-musl' | 'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz'
+    OS.Family.LINUX   | OS.Arch.ARM64 | 'aarch64-unknown-linux-gnu' | 'git-semver-v0.2.0-aarch64-unknown-linux-gnu.tar.gz'
+    OS.Family.MAC     | OS.Arch.AMD64 | 'x86_64-apple-darwin'       | 'git-semver-v0.2.0-x86_64-apple-darwin.tar.gz'
+    OS.Family.MAC     | OS.Arch.ARM64 | 'aarch64-apple-darwin'      | 'git-semver-v0.2.0-aarch64-apple-darwin.tar.gz'
+    OS.Family.WINDOWS | OS.Arch.AMD64 | 'x86_64-pc-windows-msvc'    | 'git-semver-v0.2.0-x86_64-pc-windows-msvc.zip'
+    OS.Family.WINDOWS | OS.Arch.ARM64 | 'aarch64-pc-windows-msvc'   | 'git-semver-v0.2.0-aarch64-pc-windows-msvc.zip'
+  }
+
+  def "resolve falls back to linux gnu when musl absent and ignores sidecars"() {
+    given:
+    server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', [
+      'git-semver-v0.2.0-x86_64-unknown-linux-gnu.tar.gz.sha256': 'sig'.bytes,
+      'git-semver-v0.2.0-x86_64-unknown-linux-gnu.tar.gz': 'gnu'.bytes
+    ])
+
+    when:
+    def resolved = GitHubClient.resolve('boxheed/git-semver', OS.Arch.AMD64, OS.Family.LINUX, 'v0.2.0')
+
+    then:
+    resolved.assetName == 'git-semver-v0.2.0-x86_64-unknown-linux-gnu.tar.gz'
+    resolved.targetTriple == 'x86_64-unknown-linux-gnu'
+  }
+
+  def "resolve supports suffix matching when archive tag differs from release tag"() {
+    given:
+    server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', [
+      'custom-prefix-x86_64-apple-darwin.tar.gz': 'mac'.bytes
+    ])
+
+    when:
+    def resolved = GitHubClient.resolve('boxheed/git-semver', OS.Arch.AMD64, OS.Family.MAC, 'v0.2.0')
+
+    then:
+    resolved.assetName == 'custom-prefix-x86_64-apple-darwin.tar.gz'
+    resolved.targetTriple == 'x86_64-apple-darwin'
+  }
 }

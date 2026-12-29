@@ -142,7 +142,9 @@ public class GitSemverCache {
     String assetDigest,
     String assetName,
     String downloadUrl,
-    long installedAt = System.currentTimeMillis()
+    long installedAt = System.currentTimeMillis(),
+    String targetTriple = null,
+    String checksumSource = null
   ) {
     Map<String, Object> meta = new LinkedHashMap<>()
     meta.put('schemaVersion', METADATA_SCHEMA_VERSION)
@@ -157,6 +159,8 @@ public class GitSemverCache {
     meta.put('assetName', assetName ?: null)
     meta.put('downloadUrl', downloadUrl ?: null)
     meta.put('installedAt', installedAt)
+    meta.put('targetTriple', targetTriple ?: null)
+    meta.put('checksumSource', checksumSource ?: null)
     return meta
   }
 

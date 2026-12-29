@@ -61,7 +61,7 @@ class GitSemverPluginSpec extends Specification {
     extension.location.get() == '.git-semver'
 
     extension.repository instanceof org.gradle.api.provider.Property
-    extension.repository.get() == 'PSanetra/git-semver'
+    extension.repository.get() == 'boxheed/git-semver'
 
     extension.prefix instanceof org.gradle.api.provider.Property
     extension.prefix.get() == 'v'
@@ -88,7 +88,7 @@ class GitSemverPluginSpec extends Specification {
     !extension.apiBaseUrl.isPresent()
   }
 
-  def "run GitSemverCurrentVersionTask trims output and passes latest args"() {
+  def "run GitSemverCurrentVersionTask trims output and passes Rust current --repo args"() {
     setup:
     def root = fsFixture.getCurrentPath().toFile()
     OfflineTestSupport.initGitRepo(root)
@@ -106,7 +106,7 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     task.currentVersion.get() == '1.2.3'
-    argsLog.readLines() == ["latest -w ${root.absolutePath}"]
+    argsLog.readLines() == ["current --repo ${root.absolutePath}"]
   }
 
   def "run GitSemverCurrentVersionTask throws on non-zero exit"() {
@@ -127,7 +127,7 @@ class GitSemverPluginSpec extends Specification {
   }
 
   @Unroll
-  def "run GitSemverNextVersionTask passes stable=#stableFlag and trims output"() {
+  def "run GitSemverNextVersionTask passes Rust next --repo args with stable=#stableFlag"() {
     setup:
     def root = fsFixture.getCurrentPath().toFile()
     OfflineTestSupport.initGitRepo(root)
@@ -147,7 +147,7 @@ class GitSemverPluginSpec extends Specification {
     String result = GitSemverNextVersionTask.run(task.execOperations, [
       projectDir: root,
       semverDir: '.git-semver',
-      repository: 'PSanetra/git-semver',
+      repository: 'boxheed/git-semver',
       version: 'latest',
       os: null,
       arch: null,
@@ -158,13 +158,42 @@ class GitSemverPluginSpec extends Specification {
     task.runTask()
 
     then:
-    result == expected
-    argsLog.readLines().every { it == "next --stable=${stableFlag} -w ${root.absolutePath}" }
+    result == '1.3.0'
+    argsLog.readLines().every { it == "next --repo ${root.absolutePath}" }
 
     where:
-    stableFlag | expected
-    true       | '1.3.0'
-    false      | '1.3.0-alpha.1'
+    stableFlag << [true, false]
+  }
+
+  def "explicit PSanetra/git-semver repository invokes legacy CLI flags"() {
+    setup:
+    def root = fsFixture.getCurrentPath().toFile()
+    OfflineTestSupport.initGitRepo(root)
+    File argsLog = new File(root, 'stub-args.log')
+    OfflineTestSupport.installStubBinary(root, [
+      repository: 'PSanetra/git-semver',
+      argsLog: argsLog,
+      latestOutput: '1.2.3',
+      nextUnstableOutput: '1.3.0-alpha.1'
+    ])
+    Project project = ProjectBuilder.builder().withProjectDir(root).build()
+    new GitSemverPlugin().apply(project)
+    def extension = project.extensions.getByName(GitSemverPlugin.NAME)
+    extension.repository.set('PSanetra/git-semver')
+    extension.stable.set(false)
+
+    when:
+    def cur = project.getTasksByName(GitSemverCurrentVersionTask.NAME, false).iterator().next()
+    def nxt = project.getTasksByName(GitSemverNextVersionTask.NAME, false).iterator().next()
+    cur.runTask()
+    nxt.runTask()
+
+    then:
+    cur.currentVersion.get() == '1.2.3'
+    argsLog.readLines() == [
+      "latest -w ${root.absolutePath}",
+      "next --stable=false -w ${root.absolutePath}"
+    ]
   }
 
   def "run GitSemverNextVersionTask throws on non-zero exit"() {
@@ -184,23 +213,22 @@ class GitSemverPluginSpec extends Specification {
     ex.message == 'Unable to run git-semver'
   }
 
-  def "run GitSemverInstallAllTask downloads all five targets into source-scoped paths with metadata"() {
+  def "run GitSemverInstallAllTask downloads all five Rust targets with SHA256SUMS"() {
     setup:
     def root = fsFixture.getCurrentPath().toFile()
-    byte[] unixTgz = OfflineTestSupport.createTgzBytes(workDir, 'git-semver', '#!/bin/sh\necho 6.10.0\n')
-    byte[] winTgz = OfflineTestSupport.createTgzBytes(workDir, 'git-semver.exe', 'win-stub')
-    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [
-      'git-semver_v6.10.0_linux_amd64.tgz': unixTgz,
-      'git-semver_v6.10.0_linux_arm64.tgz': unixTgz,
-      'git-semver_v6.10.0_darwin_amd64.tgz': unixTgz,
-      'git-semver_v6.10.0_darwin_arm64.tgz': unixTgz,
-      'git-semver_v6.10.0_windows_amd64.tgz': winTgz
-    ])
+    Map<String, byte[]> assets = [
+      'git-semver-v0.2.0-x86_64-unknown-linux-musl.tar.gz': OfflineTestSupport.createRustArchiveBytes(workDir, 'v0.2.0', 'x86_64-unknown-linux-musl', '.tar.gz', '#!/bin/sh\necho 0.2.0\n'),
+      'git-semver-v0.2.0-aarch64-unknown-linux-gnu.tar.gz': OfflineTestSupport.createRustArchiveBytes(workDir, 'v0.2.0', 'aarch64-unknown-linux-gnu', '.tar.gz', '#!/bin/sh\necho 0.2.0\n'),
+      'git-semver-v0.2.0-x86_64-apple-darwin.tar.gz': OfflineTestSupport.createRustArchiveBytes(workDir, 'v0.2.0', 'x86_64-apple-darwin', '.tar.gz', '#!/bin/sh\necho 0.2.0\n'),
+      'git-semver-v0.2.0-aarch64-apple-darwin.tar.gz': OfflineTestSupport.createRustArchiveBytes(workDir, 'v0.2.0', 'aarch64-apple-darwin', '.tar.gz', '#!/bin/sh\necho 0.2.0\n'),
+      'git-semver-v0.2.0-x86_64-pc-windows-msvc.zip': OfflineTestSupport.createRustArchiveBytes(workDir, 'v0.2.0', 'x86_64-pc-windows-msvc', '.zip', 'win-stub')
+    ]
+    server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', assets)
     Project project = ProjectBuilder.builder().withProjectDir(root).build()
 
     when:
     new GitSemverPlugin().apply(project)
-    project.extensions.getByName(GitSemverPlugin.NAME).version.set('v6.10.0')
+    project.extensions.getByName(GitSemverPlugin.NAME).version.set('v0.2.0')
     def task = project.getTasksByName(GitSemverInstallAllTask.NAME, false).iterator().next()
     task.runTask()
 
@@ -212,30 +240,28 @@ class GitSemverPluginSpec extends Specification {
       [OS.Family.MAC, OS.Arch.ARM64],
       [OS.Family.WINDOWS, OS.Arch.AMD64]
     ].every { pair ->
-      File bin = GitSemverCache.binaryFile(new File(root, '.git-semver'), 'PSanetra/git-semver', 'v6.10.0', pair[0], pair[1])
-      bin.exists() && GitSemverCache.metadataFileFor(bin).exists()
+      File bin = GitSemverCache.binaryFile(new File(root, '.git-semver'), 'boxheed/git-semver', 'v0.2.0', pair[0], pair[1])
+      bin.exists() && GitSemverCache.metadataFileFor(bin).exists() &&
+        bin.parentFile.listFiles()*.name.sort() == [bin.name, "${bin.name}.meta.json"].sort()
     }
-    server.getDownloadCount('git-semver_v6.10.0_linux_amd64.tgz') == 1
-    server.getDownloadCount('git-semver_v6.10.0_linux_arm64.tgz') == 1
-    server.getDownloadCount('git-semver_v6.10.0_darwin_amd64.tgz') == 1
-    server.getDownloadCount('git-semver_v6.10.0_darwin_arm64.tgz') == 1
-    server.getDownloadCount('git-semver_v6.10.0_windows_amd64.tgz') == 1
+    assets.keySet().every { server.getDownloadCount(it) == 1 }
   }
 
-  def "run GitSemverInstallTask downloads offline into source-scoped cache and reuses verified binary"() {
+  def "run GitSemverInstallTask downloads Rust release with SHA256SUMS and reuses verified binary"() {
     setup:
     def root = fsFixture.getCurrentPath().toFile()
     OS.Family os = OS.getOs('current')
     OS.Arch arch = OS.getArch('current')
-    String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
-    String assetName = "git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
-    byte[] tgz = OfflineTestSupport.createTgzBytes(workDir, innerName, '#!/bin/sh\necho 6.10.0\n')
-    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', [(assetName): tgz])
+    String target = OfflineTestSupport.rustTargetFor(os, arch)
+    String ext = os == OS.Family.WINDOWS ? '.zip' : '.tar.gz'
+    String assetName = "git-semver-v0.2.0-${target}${ext}"
+    byte[] archive = OfflineTestSupport.createRustArchiveBytes(workDir, 'v0.2.0', target, ext, '#!/bin/sh\necho 0.2.0\n')
+    server.stubRustRelease('boxheed/git-semver', 'v0.2.0', 'v0.2.0', [(assetName): archive])
     Project project = ProjectBuilder.builder().withProjectDir(root).build()
 
     when:
     new GitSemverPlugin().apply(project)
-    project.extensions.getByName(GitSemverPlugin.NAME).version.set('v6.10.0')
+    project.extensions.getByName(GitSemverPlugin.NAME).version.set('v0.2.0')
     def task = project.getTasksByName(GitSemverInstallTask.NAME, false).iterator().next()
     task.runTask()
     OfflineTestSupport.resetAllCaches()
@@ -244,7 +270,7 @@ class GitSemverPluginSpec extends Specification {
 
     then:
     server.getDownloadCount(assetName) == 1
-    File expected = GitSemverCache.binaryFile(new File(root, '.git-semver'), 'PSanetra/git-semver', 'v6.10.0', os, arch)
+    File expected = GitSemverCache.binaryFile(new File(root, '.git-semver'), 'boxheed/git-semver', 'v0.2.0', os, arch)
     expected.exists()
     GitSemverCache.metadataFileFor(expected).exists()
   }
@@ -364,8 +390,8 @@ class GitSemverPluginSpec extends Specification {
     task.runTask()
 
     then:
-    OfflineTestSupport.runProcess(root, ['git', 'tag', '--list']).sout.readLines().sort() == ['release-1.3.0-alpha.1', 'v1.3.0']
-    argsLog.readLines().last() == "next --stable=false -w ${root.absolutePath}"
+    OfflineTestSupport.runProcess(root, ['git', 'tag', '--list']).sout.readLines().sort() == ['release-1.3.0', 'v1.3.0']
+    argsLog.readLines().last() == "next --repo ${root.absolutePath}"
   }
 
   def "run GitSemverTagTask fails without tagging on dirty tree or duplicate tag"() {

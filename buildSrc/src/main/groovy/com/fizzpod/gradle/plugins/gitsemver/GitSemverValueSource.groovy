@@ -81,7 +81,8 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
     context.apiBaseUrl = params.getApiBaseUrl().getOrNull()
 
     // Get Current Version
-    def currentVersion = runGitSemver(getExecOperations(), context, 'latest')
+    def currentMode = GitSemverReleaseTarget.isLegacyRepository(context.repository as String) ? 'latest' : 'current'
+    def currentVersion = runGitSemver(getExecOperations(), context, currentMode)
     if (currentVersion == null) {
       return '0.0.0-LATEST-FAILED'
     }
@@ -128,7 +129,7 @@ public abstract class GitSemverValueSource implements ValueSource<String, GitSem
   private String runGitSemver(ExecOperations execOperations, Map context, String mode) {
     context.mode = mode
     try {
-      if (mode == 'latest') {
+      if (mode == 'latest' || mode == 'current') {
         return GitSemverCurrentVersionTask.run(execOperations, context)
       } else {
         return GitSemverNextVersionTask.run(execOperations, context)
