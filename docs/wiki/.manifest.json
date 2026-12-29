@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "last_updated": "2026-12-29T13:02:12Z",
+  "last_updated": "2026-12-29T17:33:56Z",
   "sources": {
     "repo:boxheed/gradle-git-semver-plugin#docs/work-orders/WO-001-legacy-binary-parity-tests.md": {
       "content_hash": "sha256:483767725fe7be46c693e8b4b7b372d78202a966c2abd89c629abb3cf0456f6e",
@@ -106,13 +106,45 @@
       ],
       "source_type": "git_commit",
       "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin#docs/work-orders/WO-004-semver-json-contract.md": {
+      "content_hash": "sha256:925bbb5e7934227a5c4ec70936f95e2967f25fff3b14b3c002be1b98dee2620d",
+      "last_ingested": "2026-12-29T17:33:56Z",
+      "pages_produced": [
+        "concepts/version-computation-and-tasks.md",
+        "concepts/offline-parity-testing.md",
+        "references/wo-004-semver-json-contract.md"
+      ],
+      "source_type": "document",
+      "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin#docs/adrs/ADR-003-rust-git-semver-json-cli-contract.md": {
+      "content_hash": "sha256:dbd7622a59f9c2dec388dc14aaec846616972a2529c6c25d29e1d772a35c1f77",
+      "last_ingested": "2026-12-29T17:33:56Z",
+      "pages_produced": [
+        "concepts/version-computation-and-tasks.md",
+        "references/wo-004-semver-json-contract.md"
+      ],
+      "source_type": "document",
+      "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin@d3f4b439c138ad55a08d9fbb368777618c8f2b6a": {
+      "content_hash": "sha256:d3f4b439c138ad55a08d9fbb368777618c8f2b6a",
+      "last_ingested": "2026-12-29T17:33:56Z",
+      "pages_produced": [
+        "concepts/version-computation-and-tasks.md",
+        "concepts/offline-parity-testing.md",
+        "references/wo-004-semver-json-contract.md"
+      ],
+      "source_type": "git_commit",
+      "project": "gradle-git-semver-plugin"
     }
   },
   "projects": {
     "gradle-git-semver-plugin": {
       "source_repo": "github.com/boxheed/gradle-git-semver-plugin",
-      "last_synced": "2026-12-29T13:02:12Z",
-      "last_commit_synced": "0766d10ad7968e3f37045e01433f4345d332f51e",
+      "last_synced": "2026-12-29T17:33:56Z",
+      "last_commit_synced": "d3f4b439c138ad55a08d9fbb368777618c8f2b6a",
       "pages_in_vault": [
         "index.md",
         "concepts/binary-resolution-and-caching.md",
@@ -120,13 +152,14 @@
         "concepts/offline-parity-testing.md",
         "references/wo-001-legacy-binary-parity-tests.md",
         "references/wo-002-cache-source-migration.md",
-        "references/wo-003-retarget-rust-semver.md"
+        "references/wo-003-retarget-rust-semver.md",
+        "references/wo-004-semver-json-contract.md"
       ]
     }
   },
   "stats": {
-    "total_sources_ingested": 9,
-    "total_pages": 7,
+    "total_sources_ingested": 12,
+    "total_pages": 8,
     "total_projects": 1,
     "last_full_rebuild": null
   }
