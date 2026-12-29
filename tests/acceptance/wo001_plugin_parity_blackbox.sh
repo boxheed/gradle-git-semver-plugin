@@ -118,6 +118,9 @@ write_stub_binary() {
   local latest_rc="${5:-0}"
   local next_rc="${6:-0}"
   local log_file="$7"
+  local repo="${8:-PSanetra/git-semver}"
+  local source_key="${9:-psanetra__git-semver}"
+  local ver="${10:-v6.10.0}"
   mkdir -p "$(dirname "$path")"
   cat >"$path" <<EOF
 #!/usr/bin/env bash
@@ -147,6 +150,28 @@ echo "unexpected command: \$cmd" >&2
 exit 9
 EOF
   chmod +x "$path"
+  python3 - "$path" "$repo" "$source_key" "$ver" "$OS_ID" "$ARCH_ID" <<'PY'
+import hashlib, json, os, sys, time
+path, repo, source_key, ver, os_id, arch_id = sys.argv[1:]
+with open(path, "rb") as fh:
+    sha = hashlib.sha256(fh.read()).hexdigest()
+meta = {
+    "schemaVersion": 1,
+    "repository": repo,
+    "sourceKey": source_key,
+    "version": ver,
+    "os": os_id,
+    "arch": arch_id,
+    "binaryName": os.path.basename(path),
+    "binarySha256": sha,
+    "assetDigest": None,
+    "assetName": f"{os.path.basename(path)}.tgz",
+    "downloadUrl": f"https://example.invalid/{source_key}/{ver}.tgz",
+    "installedAt": int(time.time() * 1000),
+}
+with open(path + ".meta.json", "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=2)
+PY
 }
 
 run_gradle() {
@@ -165,7 +190,7 @@ git -C "$CONSUMER_DIR" commit -q -m "chore: initial commit"
 git -C "$CONSUMER_DIR" tag v1.2.3
 
 LOG_FILE="$TMP_DIR/stub-invocations.log"
-STUB_BIN="$CONSUMER_DIR/.git-semver/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+STUB_BIN="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
 
 echo "[acceptance] Case 1: Default extension properties"
 write_stub_binary "$STUB_BIN" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$LOG_FILE"
@@ -224,15 +249,19 @@ if run_gradle "$CONSUMER_DIR" tagSemver -PqaPrefix=rel- >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "[acceptance] Case 6: TTL newest-mtime selection and legacy repo/version bypass characterization"
-OLDER_BIN="$CONSUMER_DIR/.git-semver/git-semver_v6.9.0_${OS_ID}_${ARCH_ID}"
-write_stub_binary "$OLDER_BIN" "6.9.0" "6.9.1" "6.9.1-rc.1" 0 0 "$LOG_FILE"
-write_stub_binary "$STUB_BIN" "6.10.0" "6.10.0" "6.10.1-rc.1" 0 0 "$LOG_FILE"
+echo "[acceptance] Case 6: TTL newest-mtime selection for latest and source/pinned isolation (WO-002)"
+OLDER_BIN="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.9.0_${OS_ID}_${ARCH_ID}"
+write_stub_binary "$OLDER_BIN" "6.9.0" "6.9.0" "6.9.1-rc.1" 0 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.9.0"
+write_stub_binary "$STUB_BIN" "6.10.0" "6.10.0" "6.10.1-rc.1" 0 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0"
 touch -d '2 hours ago' "$OLDER_BIN"
 touch -d '10 minutes ago' "$STUB_BIN"
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=custom/other-repo -PqaVersion=v6.9.0)"
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaVersion=v6.9.0)"
+echo "$out" | grep -q '^COMPUTED_VERSION=6\.9\.0$' || { echo "$out"; exit 1; }
+out="$(run_gradle "$CONSUMER_DIR" printVersion)"
 echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.0$' || { echo "$out"; exit 1; }
-rm -f "$OLDER_BIN"
+out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=custom/other-repo -PqaVersion=v6.9.0)"
+echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
+rm -f "$OLDER_BIN" "${OLDER_BIN}.meta.json"
 
 echo "[acceptance] Case 7: Non-zero binary exit handling & error sentinel fallbacks (adversarial)"
 write_stub_binary "$STUB_BIN" "1.2.3" "1.2.4" "1.2.4-rc.1" 2 0 "$LOG_FILE"
