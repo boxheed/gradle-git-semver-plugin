@@ -20,6 +20,9 @@ public class OsSpec extends ProjectSpec {
     'LINUX'    | OS.Family.LINUX
     'mac'      | OS.Family.MAC
     'MAC'      | OS.Family.MAC
+    'macos'    | OS.Family.MAC
+    'macOS'    | OS.Family.MAC
+    ' MACOS '  | OS.Family.MAC
     'darwin'   | OS.Family.MAC
     ' darwin'  | OS.Family.MAC
     ' darwin ' | OS.Family.MAC
@@ -40,11 +43,14 @@ public class OsSpec extends ProjectSpec {
     'ARM64'   | OS.Arch.ARM64
     'arm64'   | OS.Arch.ARM64
     'AMD64'   | OS.Arch.AMD64
-    'amd64'   | OS.Arch.AMD64
-    ' amd64'  | OS.Arch.AMD64
-    ' amd64 ' | OS.Arch.AMD64
-    'x86_64'  | null
-    'aarch64' | null
+    'amd64'    | OS.Arch.AMD64
+    ' amd64'   | OS.Arch.AMD64
+    ' amd64 '  | OS.Arch.AMD64
+    'x86_64'   | OS.Arch.AMD64
+    'X86_64'   | OS.Arch.AMD64
+    ' x86_64 ' | OS.Arch.AMD64
+    'aarch64'  | OS.Arch.ARM64
+    'AARCH64'  | OS.Arch.ARM64
     ''        | null
     '   '     | null
     'banana'  | null
@@ -64,6 +70,7 @@ public class OsSpec extends ProjectSpec {
     'linux'   | OS.Family.LINUX
     'darwin'  | OS.Family.MAC
     'mac'     | OS.Family.MAC
+    'macos'   | OS.Family.MAC
     'windows' | OS.Family.WINDOWS
     'freebsd' | null
   }
@@ -80,7 +87,7 @@ public class OsSpec extends ProjectSpec {
     'current' | OS.Arch.resolve()
     'amd64'   | OS.Arch.AMD64
     'arm64'   | OS.Arch.ARM64
-    'x86_64'  | null
-    'aarch64' | null
+    'x86_64'  | OS.Arch.AMD64
+    'aarch64' | OS.Arch.ARM64
   }
 }

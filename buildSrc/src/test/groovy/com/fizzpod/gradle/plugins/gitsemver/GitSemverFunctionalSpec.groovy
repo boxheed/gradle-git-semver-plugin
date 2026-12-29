@@ -59,7 +59,7 @@ tasks.register('printVersion') {
       .withArguments(args as List<String>)
   }
 
-  def "semver and nextSemver tasks invoke local stub with expected arguments"() {
+  def "semver and nextSemver tasks invoke Rust CLI by default and legacy CLI for PSanetra/git-semver"() {
     given:
     File argsLog = new File(projectDir, 'stub-args.log')
     OfflineTestSupport.installStubBinary(projectDir, [
@@ -71,24 +71,43 @@ tasks.register('printVersion') {
     writeBuildFile()
 
     when:
-    BuildResult stableResult = runner('semver', 'nextSemver', '--console=plain').build()
+    BuildResult rustResult = runner('semver', 'nextSemver', '--console=plain').build()
 
     then:
-    stableResult.task(':semver').outcome == TaskOutcome.SUCCESS
-    stableResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
-    stableResult.output.contains('1.2.3')
-    stableResult.output.contains('1.3.0')
-    argsLog.readLines().any { it == "latest -w ${projectDir.absolutePath}" }
-    argsLog.readLines().any { it == "next --stable=true -w ${projectDir.absolutePath}" }
+    rustResult.task(':semver').outcome == TaskOutcome.SUCCESS
+    rustResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
+    rustResult.output.contains('1.2.3')
+    rustResult.output.contains('1.3.0')
+    argsLog.readLines().any { it == "current --repo ${projectDir.absolutePath}" }
+    argsLog.readLines().any { it == "next --repo ${projectDir.absolutePath}" }
 
     when:
     argsLog.text = ''
     writeBuildFile('gitSemver { stable = false }')
-    BuildResult unstableResult = runner('nextSemver', '--console=plain').build()
+    BuildResult rustStableFalseResult = runner('nextSemver', '--console=plain').build()
 
     then:
-    unstableResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
-    unstableResult.output.contains('1.3.0-alpha.1')
+    rustStableFalseResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
+    rustStableFalseResult.output.contains('1.3.0')
+    argsLog.readLines().every { it == "next --repo ${projectDir.absolutePath}" || it == "current --repo ${projectDir.absolutePath}" }
+
+    when:
+    argsLog.text = ''
+    OfflineTestSupport.installStubBinary(projectDir, [
+      repository: 'PSanetra/git-semver',
+      argsLog: argsLog,
+      latestOutput: '1.2.3',
+      nextStableOutput: '1.3.0',
+      nextUnstableOutput: '1.3.0-alpha.1'
+    ])
+    writeBuildFile("gitSemver { repository = 'PSanetra/git-semver'; stable = false }")
+    BuildResult legacyResult = runner('semver', 'nextSemver', '--console=plain').build()
+
+    then:
+    legacyResult.task(':semver').outcome == TaskOutcome.SUCCESS
+    legacyResult.task(':nextSemver').outcome == TaskOutcome.SUCCESS
+    legacyResult.output.contains('1.3.0-alpha.1')
+    argsLog.readLines().any { it == "latest -w ${projectDir.absolutePath}" }
     argsLog.readLines().any { it == "next --stable=false -w ${projectDir.absolutePath}" }
   }
 

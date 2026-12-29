@@ -80,7 +80,7 @@ class GitSemverValueSourceSpec extends Specification {
     createExtension(root).computedVersion.get() == '1.2.3-SNAPSHOT'
   }
 
-  def "computedVersion passes configured stable flag to next invocation"() {
+  def "computedVersion uses Rust CLI and treats stable=false as a no-op"() {
     given:
     def root = tempDir.resolve('unstable-repo').toFile()
     OfflineTestSupport.initGitRepo(root)
@@ -100,8 +100,54 @@ class GitSemverValueSourceSpec extends Specification {
     String version = extension.computedVersion.get()
 
     then:
+    version == '1.3.0-SNAPSHOT'
+    argsLog.readLines() == [
+      "current --repo ${root.absolutePath}",
+      "next --repo ${root.absolutePath}"
+    ]
+  }
+
+  def "computedVersion uses legacy CLI when repository is PSanetra/git-semver"() {
+    given:
+    def root = tempDir.resolve('legacy-cli-vs').toFile()
+    OfflineTestSupport.initGitRepo(root)
+    File argsLog = new File(root, 'stub-args.log')
+    OfflineTestSupport.installStubBinary(root, [
+      repository: 'PSanetra/git-semver',
+      argsLog: argsLog,
+      latestOutput: '1.2.3',
+      nextStableOutput: '1.3.0',
+      nextUnstableOutput: '1.3.0-alpha.1'
+    ])
+    def extension = createExtension(root)
+    extension.repository.set('PSanetra/git-semver')
+    extension.stable.set(false)
+
+    when:
+    String version = extension.computedVersion.get()
+
+    then:
     version == '1.3.0-alpha.1-SNAPSHOT'
-    argsLog.readLines().any { it == "next --stable=false -w ${root.absolutePath}" }
+    argsLog.readLines() == [
+      "latest -w ${root.absolutePath}",
+      "next --stable=false -w ${root.absolutePath}"
+    ]
+  }
+
+  def "pre-existing psanetra__git-semver cache is not reused by default boxheed/git-semver offline"() {
+    given:
+    def root = tempDir.resolve('psanetra-isolated-vs').toFile()
+    OfflineTestSupport.initGitRepo(root)
+    File legacyScoped = OfflineTestSupport.installStubBinary(root, [
+      repository: 'PSanetra/git-semver',
+      latestOutput: '9.9.9',
+      nextStableOutput: '9.9.9'
+    ])
+    def extension = createExtension(root)
+
+    expect:
+    extension.computedVersion.get() == '0.0.0-INSTALL-FAILED'
+    legacyScoped.exists()
   }
 
   def "defaults to static version when not in a git repository"() {
@@ -240,7 +286,7 @@ class GitSemverValueSourceSpec extends Specification {
     OS.Arch arch = OS.getArch('current')
     String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
     String assetName = "git-semver_v2.1.0_${os.id}_${arch.id}.tgz"
-    byte[] tgz = OfflineTestSupport.createTgzBytes(tempDir, innerName, '#!/bin/sh\nif [ "$1" = "latest" ]; then printf "2.1.0"; else printf "2.1.0"; fi\n')
+    byte[] tgz = OfflineTestSupport.createTgzBytes(tempDir, innerName, '#!/bin/sh\nif [ "$1" = "current" ]; then printf "2.1.0"; else printf "2.1.0"; fi\n')
     server.stubReleaseForAssets('custom-org/git-semver', 'v2.1.0', 'v2.1.0', [(assetName): tgz])
     GitHubClient.apiBaseUrl = 'https://invalid.example.test'
 

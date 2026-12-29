@@ -125,15 +125,19 @@ public abstract class GitSemverNextVersionTask extends DefaultTask {
     return res
   }
 
-  static def command = { x ->
-    def mode = x.mode
+  static def command = Loggy.wrap({ x ->
     def commandParts = []
     commandParts.add(x.binary.getAbsolutePath())
-    commandParts.add(mode)
-    commandParts.add('--stable=' + x.stable)
-    commandParts.add('-w')
-    commandParts.add(x.projectDir.getAbsolutePath())
+    commandParts.add('next')
+    if (GitSemverReleaseTarget.isLegacyRepository(x.repository as String)) {
+      commandParts.add('--stable=' + x.stable)
+      commandParts.add('-w')
+      commandParts.add(x.projectDir.getAbsolutePath())
+    } else {
+      commandParts.add('--repo')
+      commandParts.add(x.projectDir.getAbsolutePath())
+    }
     x.commandParts = commandParts
     return x
-  }
+  })
 }

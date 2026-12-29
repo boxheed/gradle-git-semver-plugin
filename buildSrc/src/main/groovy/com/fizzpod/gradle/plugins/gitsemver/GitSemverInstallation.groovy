@@ -2,14 +2,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package com.fizzpod.gradle.plugins.gitsemver
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import org.apache.commons.io.FileUtils
-import org.rauschig.jarchivelib.ArchiveFormat
-import org.rauschig.jarchivelib.Archiver
-import org.rauschig.jarchivelib.ArchiverFactory
-import org.rauschig.jarchivelib.CompressionType
 
 public class GitSemverInstallation {
 
@@ -65,6 +62,7 @@ public class GitSemverInstallation {
         return targetBinary
       }
 
+      boolean requireSha256Sums = GitSemverReleaseTarget.requiresSha256Sums(canonicalRepo)
       return downloadAndInstall(
         resolved.url as String,
         targetBinary,
@@ -74,7 +72,11 @@ public class GitSemverInstallation {
         sourceKey,
         resolvedVersion,
         resolved.assetName as String,
-        resolved.assetDigest as String
+        resolved.assetDigest as String,
+        resolved.targetTriple as String,
+        resolved.sha256SumsUrl as String,
+        resolved.sha256SumsDigest as String,
+        requireSha256Sums
       )
     } catch (Exception e) {
       String message = GitSemverCache.buildInstallFailureMessage(
@@ -100,8 +102,17 @@ public class GitSemverInstallation {
     String sourceKey = null,
     String version = null,
     String assetName = null,
-    String assetDigest = null
+    String assetDigest = null,
+    String targetTriple = null,
+    String sha256SumsUrl = null,
+    String sha256SumsDigest = null,
+    boolean requireSha256Sums = false
   ) {
+    if (requireSha256Sums && (sha256SumsUrl == null || sha256SumsUrl.trim().isEmpty())) {
+      throw new IOException(
+        "Required SHA256SUMS asset is missing from release ${canonicalRepo ?: 'unknown'}@${version ?: 'unknown'}; refusing to install unverified binary"
+      )
+    }
     OS.Arch effectiveArch = arch ?: OS.getArch('current')
     String effectiveAssetName = assetName ?: extractAssetNameFromUrl(url)
     Path workTempDir = Files.createTempDirectory('git-semver-install-')
@@ -115,15 +126,36 @@ public class GitSemverInstallation {
       }
       FileUtils.copyURLToFile(new URL(url), archivePath.toFile(), 120000, 120000)
 
-      GitSemverCache.verifyAssetDigest(archivePath.toFile(), assetDigest, effectiveAssetName ?: archiveFileName)
+      String sha256SumsHash = null
+      boolean hasSha256Sums = sha256SumsUrl != null && !sha256SumsUrl.trim().isEmpty()
+      boolean hasAssetDigest = assetDigest != null && !assetDigest.trim().isEmpty()
+      if (hasSha256Sums) {
+        Path sha256SumsPath = normalizedTempDir.resolve(GitSemverReleaseTarget.SHA256SUMS_ASSET_NAME)
+        FileUtils.copyURLToFile(new URL(sha256SumsUrl), sha256SumsPath.toFile(), 120000, 120000)
+        if (sha256SumsDigest != null && !sha256SumsDigest.trim().isEmpty()) {
+          GitSemverCache.verifyAssetDigest(sha256SumsPath.toFile(), sha256SumsDigest, GitSemverReleaseTarget.SHA256SUMS_ASSET_NAME)
+        }
+        String manifestContent = Files.readString(sha256SumsPath, StandardCharsets.UTF_8)
+        sha256SumsHash = Sha256SumsVerifier.verifyArchive(
+          archivePath.toFile(),
+          effectiveAssetName ?: archiveFileName,
+          manifestContent
+        )
+      }
+      if (hasAssetDigest) {
+        GitSemverCache.verifyAssetDigest(archivePath.toFile(), assetDigest, effectiveAssetName ?: archiveFileName)
+      }
+
+      String checksumSource = resolveChecksumSource(hasSha256Sums, hasAssetDigest)
+      String effectiveAssetDigest = hasAssetDigest
+        ? assetDigest.trim()
+        : (sha256SumsHash ? "sha256:${sha256SumsHash}" : null)
 
       Path extractDir = workTempDir.resolve('extract')
-      Files.createDirectories(extractDir)
-      Archiver archiver = createArchiver(effectiveAssetName ?: url)
-      archiver.extract(archivePath.toFile(), extractDir.toFile())
+      SafeArchiveExtractor.extract(archivePath, extractDir, archiveFileName)
 
       String innerName = os == OS.Family.WINDOWS ? 'git-semver.exe' : 'git-semver'
-      Path extractedBinary = findExtractedBinary(extractDir, innerName)
+      Path extractedBinary = SafeArchiveExtractor.findExecutable(extractDir, innerName)
       if (extractedBinary == null) {
         throw new IOException("Expected executable '${innerName}' was not found inside downloaded archive '${archiveFileName}'")
       }
@@ -149,9 +181,12 @@ public class GitSemverInstallation {
           effectiveArch,
           targetBinary.name,
           binarySha256,
-          assetDigest,
+          effectiveAssetDigest,
           effectiveAssetName,
-          url
+          url,
+          System.currentTimeMillis(),
+          targetTriple,
+          checksumSource
         )
         GitSemverCache.writeMetadataAtomically(GitSemverCache.metadataFileFor(targetBinary), metadata)
       }
@@ -168,16 +203,17 @@ public class GitSemverInstallation {
     }
   }
 
-  private static Archiver createArchiver(String nameOrUrl) {
-    String lower = (nameOrUrl ?: '').toLowerCase(Locale.ROOT)
-    int qIdx = lower.indexOf('?')
-    if (qIdx >= 0) {
-      lower = lower.substring(0, qIdx)
+  private static String resolveChecksumSource(boolean hasSha256Sums, boolean hasAssetDigest) {
+    if (hasSha256Sums && hasAssetDigest) {
+      return 'SHA256SUMS+github-digest'
     }
-    if (lower.endsWith('.zip')) {
-      return ArchiverFactory.createArchiver(ArchiveFormat.ZIP)
+    if (hasSha256Sums) {
+      return 'SHA256SUMS'
     }
-    return ArchiverFactory.createArchiver(ArchiveFormat.TAR, CompressionType.GZIP)
+    if (hasAssetDigest) {
+      return 'github-digest'
+    }
+    return 'none'
   }
 
   private static String extractAssetNameFromUrl(String url) {
@@ -206,24 +242,6 @@ public class GitSemverInstallation {
       return 'archive.tgz'
     }
     return name
-  }
-
-  private static Path findExtractedBinary(Path extractDir, String innerName) {
-    Path normalizedExtractDir = extractDir.normalize()
-    Path direct = normalizedExtractDir.resolve(innerName).normalize()
-    if (direct.startsWith(normalizedExtractDir) && Files.isRegularFile(direct)) {
-      return direct
-    }
-    Files.walk(normalizedExtractDir).withCloseable { stream ->
-      return stream
-        .filter { Path p ->
-          p.normalize().startsWith(normalizedExtractDir) &&
-            Files.isRegularFile(p) &&
-            p.fileName.toString() == innerName
-        }
-        .findFirst()
-        .orElse(null)
-    }
   }
 
   static File binary(File location, String version, OS.Family os, OS.Arch arch) {
@@ -323,7 +341,10 @@ public class GitSemverInstallation {
       url: resolved.url,
       version: resolved.version,
       assetName: resolved.assetName,
-      assetDigest: resolved.assetDigest
+      assetDigest: resolved.assetDigest,
+      targetTriple: resolved.targetTriple,
+      sha256SumsUrl: resolved.sha256SumsUrl,
+      sha256SumsDigest: resolved.sha256SumsDigest
     ]
   }
 

@@ -111,7 +111,7 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
       Loggy.warn(repoStatus.warningMessage(context.projectDir))
       return context.defaultVersion ?: GitSemverPluginExtension.DEFAULT_VERSION
     }
-    context.mode = 'latest'
+    context.mode = GitSemverReleaseTarget.isLegacyRepository(context.repository as String) ? 'latest' : 'current'
     def res = Optional.ofNullable(context)
       .map { x -> GitSemverInstallTask.location(x) }
       .map { x -> GitSemverInstallTask.ttl(x) }
@@ -131,12 +131,17 @@ public abstract class GitSemverCurrentVersionTask extends DefaultTask {
   }
 
   static def command = Loggy.wrap({ x ->
-    def mode = x.mode
     def commandParts = []
     commandParts.add(x.binary.getAbsolutePath())
-    commandParts.add(mode)
-    commandParts.add('-w')
-    commandParts.add(x.projectDir.getAbsolutePath())
+    if (GitSemverReleaseTarget.isLegacyRepository(x.repository as String)) {
+      commandParts.add('latest')
+      commandParts.add('-w')
+      commandParts.add(x.projectDir.getAbsolutePath())
+    } else {
+      commandParts.add('current')
+      commandParts.add('--repo')
+      commandParts.add(x.projectDir.getAbsolutePath())
+    }
     x.commandParts = commandParts
     return x
   })
