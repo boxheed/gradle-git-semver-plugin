@@ -6,15 +6,10 @@ import java.nio.file.Path
 import org.gradle.testkit.runner.BuildResult
 import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
-import spock.lang.Shared
 import spock.lang.Specification
 import spock.lang.TempDir
 
 class GitSemverFunctionalSpec extends Specification {
-
-  @Shared
-  @TempDir
-  Path sharedTestKitDir
 
   @TempDir
   Path projectPath
@@ -59,7 +54,7 @@ tasks.register('printVersion') {
     return GradleRunner.create()
       .withProjectDir(projectDir)
       .withPluginClasspath()
-      .withTestKitDir(sharedTestKitDir.toFile())
+      .withTestKitDir(OfflineTestSupport.sharedTestKitDir())
       .withEnvironment(cleanEnv)
       .withArguments(args as List<String>)
   }

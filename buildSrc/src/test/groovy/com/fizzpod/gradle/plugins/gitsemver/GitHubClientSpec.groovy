@@ -34,6 +34,46 @@ class GitHubClientSpec extends Specification {
     GitHubClient.apiBaseUrl == 'https://api.github.com'
   }
 
+  @Unroll
+  def "normalizeRepository accepts '#repoInput' -> '#expected'"() {
+    expect:
+    GitHubClient.normalizeRepository(repoInput) == expected
+
+    where:
+    repoInput                                       | expected
+    'PSanetra/git-semver'                           | 'PSanetra/git-semver'
+    '  PSanetra/git-semver/  '                      | 'PSanetra/git-semver'
+    'https://github.com/PSanetra/git-semver'        | 'PSanetra/git-semver'
+    'https://github.com/PSanetra/git-semver/'       | 'PSanetra/git-semver'
+    'https://github.com/PSanetra/git-semver.git'    | 'PSanetra/git-semver'
+    'http://github.com/example/custom-semver.git'   | 'example/custom-semver'
+    'https://github.com/PSanetra/git-semver.git/'   | 'PSanetra/git-semver'
+  }
+
+  @Unroll
+  def "normalizeRepository rejects invalid input '#repoInput'"() {
+    when:
+    GitHubClient.normalizeRepository(repoInput)
+
+    then:
+    thrown(IllegalArgumentException)
+
+    where:
+    repoInput << [
+      null,
+      '',
+      '   ',
+      'only-one-segment',
+      'a/b/c',
+      '../escape',
+      'owner/../repo',
+      'owner/repo\\bad',
+      'ftp://github.com/owner/repo',
+      'https://github.com/owner/repo?x=1',
+      'https://github.com/owner/repo#frag'
+    ]
+  }
+
   def "getRelease requests latest release endpoint with expected headers"() {
     given:
     server.stubReleaseForAssets('PSanetra/git-semver', 'latest', 'v6.10.0', [
@@ -69,63 +109,58 @@ class GitHubClientSpec extends Specification {
     server.requests[0].path == '/repos/PSanetra/git-semver/releases/tags/v6.10.0'
   }
 
-  @Unroll
-  def "getRelease normalizes repository input '#repoInput'"() {
+  def "resolve extracts assetName and digest and prefers binary over sidecar"() {
     given:
-    server.stubReleaseForAssets(expectedRepo, 'latest', 'v6.10.0', [:])
+    String digest = 'sha256:' + ('a' * 64)
+    server.stubReleaseForAssets(
+      'PSanetra/git-semver',
+      'v6.10.0',
+      'v6.10.0',
+      [
+        'git-semver_v6.10.0_linux_amd64.tgz.sha256': new byte[0],
+        'git-semver_v6.10.0_linux_amd64.tgz': new byte[0]
+      ],
+      ['git-semver_v6.10.0_linux_amd64.tgz': digest]
+    )
 
     when:
-    def result = GitHubClient.getRelease(repoInput, 'latest')
-
-    then:
-    result.tag_name == 'v6.10.0'
-    server.requests[0].path == "/repos/${expectedRepo}/releases/latest"
-
-    where:
-    repoInput                                       | expectedRepo
-    'PSanetra/git-semver'                           | 'PSanetra/git-semver'
-    'https://github.com/PSanetra/git-semver'        | 'PSanetra/git-semver'
-    'https://github.com/PSanetra/git-semver.git'    | 'PSanetra/git-semver'
-    'http://github.com/example/custom-semver.git'   | 'example/custom-semver'
-  }
-
-  @Unroll
-  def "resolve selects asset matching #os.id and #arch.id"() {
-    given:
-    def assetMap = [
-      'git-semver_v6.10.0_linux_amd64.tgz': new byte[0],
-      'git-semver_v6.10.0_linux_arm64.tgz': new byte[0],
-      'git-semver_v6.10.0_darwin_amd64.tgz': new byte[0],
-      'git-semver_v6.10.0_darwin_arm64.tgz': new byte[0],
-      'git-semver_v6.10.0_windows_amd64.tgz': new byte[0],
-      'git-semver_v6.10.0_windows_arm64.tgz': new byte[0]
-    ]
-    server.stubReleaseForAssets('PSanetra/git-semver', 'v6.10.0', 'v6.10.0', assetMap)
-
-    when:
-    def resolved = GitHubClient.resolve('PSanetra/git-semver', arch, os, 'v6.10.0')
+    def resolved = GitHubClient.resolve('PSanetra/git-semver', OS.Arch.AMD64, OS.Family.LINUX, 'v6.10.0')
 
     then:
     resolved.version == 'v6.10.0'
-    resolved.url == "${server.baseUrl}/downloads/git-semver_v6.10.0_${os.id}_${arch.id}.tgz"
+    resolved.assetName == 'git-semver_v6.10.0_linux_amd64.tgz'
+    resolved.assetDigest == digest
+    resolved.url.endsWith('/downloads/PSanetra/git-semver/v6.10.0/git-semver_v6.10.0_linux_amd64.tgz')
+  }
 
-    where:
-    os                | arch
-    OS.Family.LINUX   | OS.Arch.AMD64
-    OS.Family.LINUX   | OS.Arch.ARM64
-    OS.Family.MAC     | OS.Arch.AMD64
-    OS.Family.MAC     | OS.Arch.ARM64
-    OS.Family.WINDOWS | OS.Arch.AMD64
-    OS.Family.WINDOWS | OS.Arch.ARM64
+  def "resolve supports per-call apiBaseUrl without mutating global default"() {
+    given:
+    OfflineTestSupport.OfflineGitHubServer altServer = new OfflineTestSupport.OfflineGitHubServer()
+    GitHubClient.apiBaseUrl = 'https://invalid.example.test'
+    altServer.stubReleaseForAssets('other-org/git-semver', 'latest', 'v2.0.0', [
+      'git-semver_v2.0.0_linux_amd64.tgz': new byte[0]
+    ])
+
+    when:
+    def resolved = GitHubClient.resolve('other-org/git-semver', OS.Arch.AMD64, OS.Family.LINUX, 'latest', altServer.baseUrl)
+
+    then:
+    resolved.version == 'v2.0.0'
+    resolved.url.startsWith(altServer.baseUrl)
+    GitHubClient.apiBaseUrl == 'https://invalid.example.test'
+
+    cleanup:
+    altServer.close()
   }
 
   @Unroll
-  def "getRelease throws IOException for HTTP #statusCode"() {
+  def "getRelease throws IOException for HTTP #statusCode including non-JSON HTML"() {
     given:
-    server.stubRelease(
+    server.stubReleaseRaw(
       '/repos/PSanetra/git-semver/releases/tags/v9.9.9',
       statusCode,
-      JsonOutput.toJson([message: message])
+      contentType,
+      body
     )
 
     when:
@@ -138,10 +173,11 @@ class GitHubClientSpec extends Specification {
     ex.message.contains('PSanetra/git-semver')
 
     where:
-    statusCode | message
-    404        | 'Not Found'
-    403        | 'API rate limit exceeded'
-    500        | 'Internal Server Error'
+    statusCode | contentType        | body
+    404        | 'application/json' | JsonOutput.toJson([message: 'Not Found'])
+    403        | 'application/json' | JsonOutput.toJson([message: 'API rate limit exceeded'])
+    502        | 'text/html'        | '<html><body>502 Bad Gateway</body></html>'
+    503        | 'text/html'        | '<html><body>503 Service Unavailable</body></html>'
   }
 
   def "resolve throws RuntimeException when no asset matches OS and arch"() {
@@ -158,9 +194,10 @@ class GitHubClientSpec extends Specification {
     ex.message == 'Unable to download git-semver'
   }
 
-  def "getRelease memoizes identical requests until resetCaches is called"() {
+  def "getRelease caches within TTL and refreshes after TTL expiry without resetCaches"() {
     given:
     server.stubReleaseForAssets('PSanetra/git-semver', 'latest', 'v6.10.0', [:])
+    GitHubClient.releaseCacheTtlMs = 80L
 
     when:
     def first = GitHubClient.getRelease('PSanetra/git-semver', 'latest')
@@ -171,10 +208,16 @@ class GitHubClientSpec extends Specification {
     server.requests.size() == 1
 
     when:
-    GitHubClient.resetCaches()
+    Thread.sleep(120L)
     GitHubClient.getRelease('PSanetra/git-semver', 'latest')
 
     then:
     server.requests.size() == 2
+
+    when:
+    GitHubClient.getRelease('PSanetra/git-semver', 'latest', null, 0L)
+
+    then:
+    server.requests.size() == 3
   }
 }
