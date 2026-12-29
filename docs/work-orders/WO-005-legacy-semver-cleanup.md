@@ -1,0 +1,100 @@
+# WO-005: Remove Legacy `PSanetra/git-semver` Support, Enforce Uniform `SHA256SUMS`, and Clean Up Legacy Internals (Breaking Change)
+
+- **Status:** Approved
+- **Branch:** `feat/wo-005-legacy-semver-cleanup`
+
+## Goal
+Make a clean breaking cutover to the Rust `boxheed/git-semver` contract (`--json` CLI + Rust target-triple archives + mandatory `SHA256SUMS` for all repositories) by removing all legacy `PSanetra/git-semver` runtime fallback paths (CLI, tagging, two-call `ValueSource`, and `<os>_<arch>` substring asset matching), failing fast with an actionable migration error whenever `PSanetra/git-semver` is configured, unwiring `stable` from all tasks and `GitSemverValueSource`, pruning unused legacy helpers and dependencies (`jarchivelib`, `json-path`), keeping `@Deprecated` extension DSL members (`stable`, `flags`, `resolve`) functional with clear deprecation warnings, and preserving ADR-001's non-destructive legacy cache isolation.
+
+## Affected Boundaries
+- `buildSrc/build.gradle`
+  - Remove unused `com.jayway.jsonpath:json-path:3.0.0` (and its now-unused `net.minidev:json-smart` constraint if absent from the resolved dependency graph).
+  - Remove unused `org.rauschig:jarchivelib:1.2.0` and declare direct dependencies `org.apache.commons:commons-compress:1.26.2` (used by `SafeArchiveExtractor`) and `org.apache.commons:commons-lang3:3.18.0` (used by `OS`), keeping existing security constraints intact (`assertj-core`, etc.).
+- `build.gradle`
+  - Remove the two duplicate `gitSemver { stable = false }` configuration blocks so this repository's own build uses clean `boxheed/git-semver` defaults.
+- `buildSrc/src/main/groovy/com/fizzpod/gradle/plugins/gitsemver/`
+  - `GitSemverReleaseTarget.groovy`: Replace `isLegacyRepository` dual-mode branching with a fail-fast validator (`assertSupportedRepository(String repository)`) that normalizes the repository and throws `IllegalArgumentException` when it equals `PSanetra/git-semver` (case-insensitive, including GitHub URL forms), advising migration to `boxheed/git-semver`. Remove Pass 3 legacy `<os.id>`/`<arch.id>` substring asset matching from `selectAsset(...)` so asset resolution uses Rust target-triple matching exclusively. Require `SHA256SUMS` unconditionally for **all** repositories (`requiresSha256Sums` always `true`).
+  - `GitHubClient.groovy`: Keep `normalizeRepository(String)` as a pure coordinate/URL normalizer (so `assertSupportedRepository` and `GitSemverCache.toSourceKey` can recognize `PSanetra/git-semver`), and call `GitSemverReleaseTarget.assertSupportedRepository(normalizedRepo)` at the start of `resolve(...)` before any HTTP call.
+  - `GitSemverPluginExtension.groovy`: Remove `spec.parameters.stable.set(getStable())` from `GitSemverValueSource` wiring; annotate `getStable()`, `getFlags()`, and `resolve` (`GitSemverVersionResolver`) as `@Deprecated` (preserving their property types and conventions so `com.fizzpod.pater-build` and existing consumer `build.gradle` scripts still configure cleanly). Emit a `Loggy.warn(...)` deprecation warning inside `GitSemverVersionResolver.toString()` advising migration to `gitSemver.computedVersion`.
+  - `GitSemverPlugin.groovy`: Remove `it.stable.set(extension.stable)` wiring from all tasks (`semver`, `nextSemver`, `tagSemver`). In `project.afterEvaluate`, emit a single `Loggy.warn(...)` deprecation warning when `gitSemver.flags` is non-blank or when `gitSemver.stable` is `false`. Do **not** reject `PSanetra/git-semver` in `project.afterEvaluate` (so unrelated tasks like `help` and `gitStatus` continue to run and task-level overrides remain respected).
+  - `GitSemverCurrentVersionTask.groovy`: Remove `@Input Property<Boolean> getStable()`, `context.stable`, and the legacy `latest -w` plain-text branch; call `assertSupportedRepository` **before** `GitRepoStatus.inspect` and always invoke `[binary, 'current', '--repo', projectDir, '--json']` with strict `GitSemverJsonParser.parseCurrent`.
+  - `GitSemverNextVersionTask.groovy`: Remove `@Input Property<Boolean> getStable()`, `context.stable`, and the legacy `next --stable=<bool> -w` plain-text branch; call `assertSupportedRepository` **before** `GitRepoStatus.inspect` and always invoke `[binary, 'next', '--repo', projectDir, '--json']` with strict `GitSemverJsonParser.parseNext`.
+  - `GitSemverTagTask.groovy`: Remove `@Input Property<Boolean> getStable()`, `context.stable`, `runLegacy(...)`, `isClean(...)`, and legacy `command` (`git -C <dir> tag`); call `assertSupportedRepository` first and always delegate to `[binary, 'tag', '--repo', projectDir, '--prefix', prefix, '--json']` with strict `GitSemverJsonParser.parseTag`.
+  - `GitSemverValueSource.groovy`: Remove `Property<Boolean> getStable()` from `Params`, `context.stable`, the legacy two-call `latest` + `next` fallback flow, and `runGitSemver(...)`; call `assertSupportedRepository` at the top of `obtain()` **before** `GitRepoStatus.inspect`, before `binaryOverride`, and outside any `try/catch` (so `IllegalArgumentException` propagates loudly instead of returning `'0.0.0'`, `'0.0.0-INSTALL-FAILED'`, or `'0.0.0-LATEST-FAILED'`), and always execute the single-call `next --repo <projectDir> --json` flow.
+  - `GitSemverInstallTask.groovy`, `GitSemverInstallAllTask.groovy`, `GitSemverInstallation.groovy`:
+    - Call `assertSupportedRepository` **before** `binaryOverride`, cache lookups, and the `try/catch` install-failure wrapper in `GitSemverInstallation.install` (so the rejection throws `IllegalArgumentException` cleanly rather than being wrapped with a misleading `"Connect to the release endpoint"` hint).
+    - Enforce `SHA256SUMS` unconditionally for all repositories in `GitSemverInstallation.install` and `downloadAndInstall` (defaulting `requireSha256Sums = true`), continuing to verify GitHub `asset.digest` alongside `SHA256SUMS` when present.
+    - Remove dead legacy helpers from `GitSemverInstallation.groovy`: `resolveTtl(...)` overloads, flat-path `binary(...)`, and unused `os`, `arch`, and `artifact` closures (`resolveCachedBinary` and `resolveArtifact` are the canonical APIs).
+    - Remove the duplicate `GitSemverInstallTask.GITSEMVER_INSTALL_DIR` constant.
+  - `Command.groovy`: Remove the unused `@Deprecated` `Process.execute()` overloads (`execute(Map)` and `runInDir(String, File)`) and unused `org.gradle.api.Project` import.
+  - `GitSemverCache.groovy`: **Preserve** ADR-001's non-destructive legacy flat-cache detection, warning, and offline remediation hint (`findLegacyFlatBinaries`, `warnLegacyFlatBinariesIfPresent`, `buildInstallFailureMessage`) and source-scoped isolation (pre-existing `<location>/psanetra__git-semver/` and flat `<location>/git-semver_*` files are never executed and never deleted).
+- `buildSrc/src/test/groovy/com/fizzpod/gradle/plugins/gitsemver/`
+  - `OfflineTestSupport.groovy`: Replace `org.rauschig.jarchivelib` in `createTgzBytes` with Apache `commons-compress` (`TarArchiveOutputStream` + `GZIPOutputStream`), preserving executable Unix permissions (`0755`) for `git-semver`/`git-semver.exe` and `0644` for non-executable entries.
+  - `StubBinaryFactory.groovy` and Spock/TestKit specs (`GitHubClientSpec.groovy`, `GitSemverInstallationSpec.groovy`, `GitSemverRustInstallationSpec.groovy`, `GitSemverPluginSpec.groovy`, `GitSemverValueSourceSpec.groovy`, `GitSemverFunctionalSpec.groovy`, `GitSemverOverridesAndCacheFunctionalSpec.groovy`, `GitSemverJsonTasksSpec.groovy`, plus a dedicated new spec if needed so every file stays strictly under **500 lines**):
+    - Migrate all existing fixtures in `GitHubClientSpec`, `GitSemverInstallationSpec`, `GitSemverRustInstallationSpec`, and `GitSemverOverridesAndCacheFunctionalSpec` off `PSanetra/git-semver`, legacy `<os>_<arch>.tgz` asset names, and `SHA256SUMS`-less releases to Rust target-triple archives + valid `SHA256SUMS` manifests (using `boxheed/git-semver` and a custom Rust fork such as `acme/custom-semver` for multi-repo isolation).
+    - Remove legacy `PSanetra/git-semver` plain-text stubbing and fallback assertions.
+    - Add focused unit and TestKit coverage for fail-fast `PSanetra/git-semver` rejection (including case/URL variants, `binary` override, cached `psanetra__git-semver/`, non-git/empty dirs, and `GitHubClient.resolve`), mandatory `SHA256SUMS` enforcement on custom forks, rejection of legacy `<os>_<arch>` assets, removal of `stable` task/`ValueSource` inputs, deprecation warnings for `stable = false`, non-blank `flags`, and `resolve`, non-destructive isolation of pre-existing `psanetra__git-semver/` and flat legacy caches, and `--configuration-cache` reuse/invalidation.
+- `README.md`
+  - Remove legacy `PSanetra/git-semver` fallback instructions, document the breaking cutover to `boxheed/git-semver` and uniform mandatory `SHA256SUMS` verification for all repositories, and document `stable`, `flags`, and `resolve` as deprecated with warnings.
+- `docs/adrs/ADR-004-remove-legacy-psanetra-semver-support.md` (drafted alongside this Work Order, superseding the legacy fallback and non-`boxheed` `SHA256SUMS` exemption clauses of `ADR-002` and `ADR-003`).
+
+## Non-Goals and Constraints
+- **Breaking Change Release Semantics:** Use a breaking Conventional Commit (e.g., `feat!: remove legacy PSanetra/git-semver support` / `BREAKING CHANGE:` footer) when landing this Work Order so semantic versioning cuts a major release cleanly.
+- **Do NOT hard-remove `stable`, `flags`, or `resolve` from `GitSemverPluginExtension`:** Keep all three as `@Deprecated` with warnings (preserving `stable = true`, `flags = ''`, and `resolve.toString()` delegating to `computedVersion`) so `com.fizzpod.pater-build` (`gradle-plugin-opinion`) and existing consumer `build.gradle` scripts do not fail DSL compilation on upgrade.
+- **Do NOT remove ADR-001 legacy flat-cache safety checks:** Pre-existing flat `<location>/git-semver_*` files and `<location>/psanetra__git-semver/` directories MUST continue to be ignored (never executed and never deleted), with actionable warnings and offline remediation guidance for flat legacy entries.
+- **Do NOT introduce new `boxheed/git-semver` CLI flags or tasks:** Options such as `--pre`, `--build`, `--lightweight`, `--allow-dirty`, `--dry-run`, or `changelog` remain out of scope for WO-005.
+- **Do NOT add any new third-party dependencies** beyond promoting already-used `org.apache.commons:commons-compress:1.26.2` and `org.apache.commons:commons-lang3:3.18.0` to direct `implementation` dependencies when removing `jarchivelib` and `json-path`.
+- **Keep all modified and newly created source and test files strictly under 500 lines**, adhering to `.editorconfig` and Spotless (`./gradlew spotlessApply`).
+- **Do not modify protected paths during `/factory-build`:** `AGENTS.md`, `docs/work-orders/`, `docs/adrs/`, `scripts/`, `tests/acceptance/`, `.github/`, `docs/wiki/`, `.githooks/`, `.agents/`, `.devcontainer/`, `metrics/`, `.gitattributes`, `.gitmodules`. *(Note for `/factory-qa`: existing acceptance scripts — especially `wo002_source_cache_and_migration.sh`, whose caching fixtures currently use `PSanetra/git-semver` and legacy `.tgz` assets, along with `wo001`, `wo003`, and `wo004` — must be updated to Rust target-triple + mandatory `SHA256SUMS` fixtures alongside new WO-005 acceptance coverage.)*
+- Pull Request targets `develop` (never `main` or `master`).
+
+## Architecture & Design Contract
+
+### 1. Uniform `boxheed/git-semver` Contract & Fail-Fast Rejection of `PSanetra/git-semver`
+- **Single execution contract for all supported repositories (`boxheed/git-semver` and custom forks):**
+  - **Asset resolution:** Rust target-triple matching only (Pass 1 exact `git-semver-<tag>-<target><ext>`, Pass 2 `<target><ext>` suffix; no legacy `<os.id>`/`<arch.id>` substring fallback).
+  - **Integrity verification:** A valid `SHA256SUMS` release asset is **mandatory for every repository** (both `boxheed/git-semver` and custom forks); missing, malformed, or mismatched `SHA256SUMS` fails loudly without installing any file. GitHub `asset.digest` continues to be verified alongside `SHA256SUMS` whenever present.
+  - **CLI & tagging contract:** Strict `--json` parsing via `GitSemverJsonParser` across `semver` (`current --repo <dir> --json`), `nextSemver` (`next --repo <dir> --json`), single-call `computedVersion` (`next --repo <dir> --json`), and delegated annotated `tagSemver` (`tag --repo <dir> --prefix <prefix> --json`).
+- **Fail-fast rejection of `PSanetra/git-semver` (exact ordering & scope):**
+  - `GitSemverReleaseTarget.assertSupportedRepository(String repository)` normalizes via `GitHubClient.normalizeRepository` and throws `IllegalArgumentException` if it equals `PSanetra/git-semver` (case-insensitive, including GitHub URL forms such as `https://github.com/PSanetra/git-semver.git`), with an actionable message stating `PSanetra/git-semver` is no longer supported and directing migration to `boxheed/git-semver`.
+  - Enforced at the **top** (before `GitRepoStatus.inspect`, before `binaryOverride`, before cache lookup, and outside `try/catch` install-failure or sentinel wrappers) of:
+    - `GitHubClient.resolve(...)`
+    - `GitSemverInstallation.install(...)` and `GitSemverInstallation.resolveCachedBinary(...)`
+    - `GitSemverInstallTask.run(...)` and `GitSemverInstallAllTask.runTask()`
+    - `GitSemverCurrentVersionTask.run(...)`, `GitSemverNextVersionTask.runStructured(...)`, and `GitSemverTagTask.run(...)`
+    - `GitSemverValueSource.obtain()` (propagating `IllegalArgumentException` directly rather than returning `'0.0.0'`, `'0.0.0-INSTALL-FAILED'`, or `'0.0.0-LATEST-FAILED'`).
+  - **Not** enforced in `project.afterEvaluate`, so unrelated tasks (`help`, `gitStatus`) still run and task-level overrides remain honored.
+
+### 2. Unwired `@Deprecated` DSL Properties (With Warnings) & Clean Task Inputs
+- **Task & `ValueSource` cleanup:** Remove `stable` from `GitSemverCurrentVersionTask`, `GitSemverNextVersionTask`, `GitSemverTagTask`, `GitSemverValueSource.Params`, and `GitSemverPlugin` task wiring.
+- **Extension DSL (`GitSemverPluginExtension`):** Keep `getStable()`, `getFlags()`, and `resolve` (`GitSemverVersionResolver`) annotated `@Deprecated` with their existing types/defaults (`stable = true`, `flags = ''`, `resolve.toString()` delegating to `computedVersion.get()`):
+  - `project.afterEvaluate` emits a single `WARN` if `gitSemver.flags` is non-blank (`gitSemver.flags` is deprecated and unused).
+  - `project.afterEvaluate` emits a single `WARN` if `gitSemver.stable` is `false` (`gitSemver.stable` is deprecated and has no effect).
+  - `GitSemverVersionResolver.toString()` emits a `WARN` (`gitSemver.resolve` is deprecated; use `gitSemver.computedVersion`).
+  - Clean consumer builds using default `boxheed/git-semver` and `gitSemver.computedVersion` (without setting `stable = false`, non-blank `flags`, or calling `resolve`) emit zero deprecation warnings.
+- **Root `build.gradle`:** Remove both duplicate `gitSemver { stable = false }` blocks.
+
+### 3. Internal Helper & Dependency Pruning
+- Remove `@Deprecated Command.execute(Map)`, `@Deprecated Command.runInDir(String, File)`, and unused `org.gradle.api.Project` import in `Command.groovy`.
+- Remove unused `GitSemverInstallation.resolveTtl(...)`, flat-path `GitSemverInstallation.binary(...)`, unused `os`/`arch`/`artifact` closures, and duplicate `GitSemverInstallTask.GITSEMVER_INSTALL_DIR`.
+- In `buildSrc/build.gradle`: remove `org.rauschig:jarchivelib:1.2.0` and `com.jayway.jsonpath:json-path:3.0.0` (and the `net.minidev:json-smart` constraint if absent from resolved configurations); declare direct `implementation 'org.apache.commons:commons-compress:1.26.2'` and `implementation 'org.apache.commons:commons-lang3:3.18.0'`.
+- Migrate `OfflineTestSupport.createTgzBytes` to `commons-compress` `TarArchiveOutputStream` + `GZIPOutputStream`.
+
+### 4. Assumed Defaults (Reversible in One Pass)
+- Pre-existing `<location>/psanetra__git-semver/` directories and flat `<location>/git-semver_*` files are never deleted and never executed when running default `boxheed/git-semver` builds.
+
+## Acceptance Criteria
+- [ ] Running `./scripts/verify.sh` passes end-to-end (Groovy compilation, Spotless formatting, all Spock unit and Gradle TestKit tests, JaCoCo verification, and `validatePlugins`) with exit code `0`, and running `./gradlew test --offline --rerun-tasks` with external HTTP/HTTPS blackholed succeeds with zero external network calls.
+- [ ] Running `./gradlew semver`, `./gradlew nextSemver`, `./gradlew tagSemver`, and evaluating `gitSemver.computedVersion` in a consumer Gradle project with default configuration (including workspaces containing pre-existing `<location>/psanetra__git-semver/` caches, and without setting `stable = false`, non-blank `flags`, or calling `resolve`) uses `boxheed/git-semver` (strict `--json` CLI, single-call `computedVersion`, delegated annotated `tagSemver`, `<location>/boxheed__git-semver/<os>_<arch>/` cache) and emits **no** deprecation warnings.
+- [ ] Explicitly configuring `repository` to `PSanetra/git-semver` (via DSL, `-PgitSemver.repository`, or `GIT_SEMVER_REPOSITORY`, in any casing or GitHub URL form such as `https://github.com/PSanetra/git-semver.git` — including when `gitSemver.binary` is set, when `<location>/psanetra__git-semver/` exists on disk, or in a non-git/empty repository) fails fast across `installSemver`, `installAllSemvers`, `semver`, `nextSemver`, `tagSemver`, and `computedVersion` with an actionable error stating `PSanetra/git-semver` is no longer supported and directing migration to `boxheed/git-semver`, while unrelated tasks (`help`, `gitStatus`) still succeed.
+- [ ] Release installation for **every** repository (`boxheed/git-semver` and custom forks) accepts only Rust target-triple archives (`git-semver-<tag>-<target><ext>` or `*<target><ext>`), rejects releases containing only legacy `<os>_<arch>` filenames (such as `git-semver_v6.10.0_linux_amd64.tgz`), and **requires** a valid `SHA256SUMS` asset (failing loudly without installing any file when `SHA256SUMS` is missing, malformed, or mismatched on both `boxheed/git-semver` and custom forks), while preserving source-scoped cache isolation between repositories.
+- [ ] Existing consumer build scripts that configure `gitSemver { stable = false }`, `gitSemver { flags = '--example' }`, or evaluate `gitSemver.resolve` continue to succeed using `boxheed/git-semver` without passing `--stable` or legacy flags to the binary, and emit a visible `WARN`-level deprecation warning for each deprecated member used.
+- [ ] The plugin's resolved runtime and test classpaths (verified via `./gradlew dependencies` / published POM metadata) no longer include `org.rauschig:jarchivelib` or `com.jayway.jsonpath:json-path`, while `.tar.gz`/`.tgz` and `.zip` installation and traversal-safe extraction continue to pass cleanly using `org.apache.commons:commons-compress`.
+- [ ] ADR-001 non-destructive legacy flat-cache isolation remains intact: pre-existing flat `<location>/git-semver_*` files (and `<location>/psanetra__git-semver/` directories) are never executed and never deleted; flat legacy files emit a warning during online refresh into `<location>/<owner>__<repo>/<os>_<arch>/` and produce an actionable remediation error when offline.
+- [ ] Consumer Gradle 9.9.4 builds with `--configuration-cache` achieve configuration-cache reuse on repeated runs under the single-path `boxheed/git-semver` contract and invalidate properly when `repository`, `version`, `location`, `binary`, or `apiBaseUrl` changes via DSL, `-P`, or environment variables.
+- [ ] `README.md` removes legacy `PSanetra/git-semver` fallback documentation, clearly documents the breaking cutover to `boxheed/git-semver`, uniform mandatory `SHA256SUMS`, and deprecation warnings for `stable`/`flags`/`resolve`, no protected paths are modified, and all modified/added source and test files are strictly under 500 lines.
+
+## Verification
+- **`./scripts/verify.sh`:** Pending
+- **`/factory-qa` Verdict:** Pending
+- **`/factory-review` Verdict:** Pending
