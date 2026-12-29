@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$REPO_ROOT/tests/acceptance/lib/common.sh"
+
+qa_unset_git_env
+qa_detect_platform
+
 TMP_DIR="$(mktemp -d /tmp/wo004-blackbox-XXXXXX)"
 MOCK_PID=""
 cleanup() {
@@ -11,45 +15,17 @@ cleanup() {
     kill "$MOCK_PID" >/dev/null 2>&1 || true
     wait "$MOCK_PID" >/dev/null 2>&1 || true
   fi
-  rm -rf "$TMP_DIR"
+  qa_cleanup_dir "$TMP_DIR"
 }
 trap cleanup EXIT
 
-export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
-export GRADLE_OPTS="${GRADLE_OPTS:--Dorg.gradle.daemon=false -Dorg.gradle.workers.max=1}"
+qa_pool_init "$TMP_DIR"
+qa_ensure_published_plugin "$REPO_ROOT" "$TMP_DIR"
+
 # Blackhole external network while allowing localhost mock GitHub API
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -XX:ActiveProcessorCount=2 -Duser.home=$HOME -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1 -Dhttp.nonProxyHosts=127.0.0.1|localhost"
 
-case "$(uname -s)" in
-  Linux*) OS_ID="linux" ;;
-  Darwin*) OS_ID="darwin" ;;
-  *) echo "[acceptance] Unsupported OS: $(uname -s)" >&2; exit 1 ;;
-esac
-
-case "$(uname -m)" in
-  x86_64|amd64) ARCH_ID="amd64" ;;
-  aarch64|arm64) ARCH_ID="arm64" ;;
-  *) echo "[acceptance] Unsupported arch: $(uname -m)" >&2; exit 1 ;;
-esac
-
-PLUGIN_REPO="$TMP_DIR/repo"
-M2_REPO="$TMP_DIR/m2"
-CONSUMER_DIR="$TMP_DIR/consumer"
-NON_GIT_DIR="$TMP_DIR/non-git"
-EMPTY_GIT_DIR="$TMP_DIR/empty-git"
-CC_DIR="$TMP_DIR/cc-consumer"
 MOCK_PORT_FILE="$TMP_DIR/mock-port"
-CLI_LOG="$TMP_DIR/cli-invocations.log"
-mkdir -p "$PLUGIN_REPO" "$M2_REPO" "$CONSUMER_DIR" "$NON_GIT_DIR" "$EMPTY_GIT_DIR" "$CC_DIR"
-
-tar -C "$REPO_ROOT" \
-  --exclude='.gradle' \
-  --exclude='build' \
-  --exclude='buildSrc/.gradle' \
-  --exclude='buildSrc/build' \
-  --exclude='.git-semver' \
-  -cf - . | tar -C "$PLUGIN_REPO" -xf -
-chmod -R u+rwX "$PLUGIN_REPO"
 
 echo "[acceptance] Verifying README.md documents --json contract and tagSemver semantics"
 python3 - "$REPO_ROOT/README.md" <<'PY'
@@ -68,33 +44,6 @@ for token in [
 ]:
     assert token in readme, f"README.md missing expected documentation token: {token}"
 PY
-
-echo "[acceptance] Publishing plugin under test to temporary Maven repo $M2_REPO"
-cat >"$TMP_DIR/publish-stub.sh" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "current" ]]; then
-  printf '{"version":"9.9.9-qa"}\n'
-elif [[ "${1:-}" == "next" ]]; then
-  printf '{"current":"9.9.9-qa","next":"9.9.9-qa","bump":null}\n'
-elif [[ "${1:-}" == "tag" ]]; then
-  printf '{"tag":"v9.9.9-qa","version":"9.9.9-qa","dry_run":false,"kind":"annotated"}\n'
-else
-  printf '9.9.9-qa'
-fi
-EOF
-chmod +x "$TMP_DIR/publish-stub.sh"
-(
-  cd "$PLUGIN_REPO"
-  ./gradlew publishToMavenLocal -Dmaven.repo.local="$M2_REPO" -PgitSemver.binary="$TMP_DIR/publish-stub.sh" --offline --no-daemon --max-workers=1 >/dev/null
-)
-
-init_git_repo() {
-  local dir="$1"
-  git -C "$dir" init -q
-  git -C "$dir" config user.email "qa@example.com"
-  git -C "$dir" config user.name "QA Tester"
-  git -C "$dir" config core.hooksPath /dev/null
-}
 
 write_consumer_files() {
   local dir="$1"
@@ -211,12 +160,6 @@ tasks.named('tagSemver') {
 EOF
 }
 
-run_gradle() {
-  local dir="$1"
-  shift
-  (cd "$dir" && "$PLUGIN_REPO/gradlew" --offline --no-daemon --max-workers=1 "$@")
-}
-
 echo "[acceptance] Starting mock GitHub Releases server for Rust & Legacy archives"
 cat >"$TMP_DIR/mock_github.py" <<'PY'
 import hashlib
@@ -226,7 +169,7 @@ import sys
 import tarfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-port_file, cli_log = sys.argv[1:3]
+port_file = sys.argv[1]
 
 def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
@@ -235,7 +178,7 @@ def make_rust_tar(tag, cur_ver, nxt_ver, bump_val):
     bump_json = "null" if bump_val is None else f'"{bump_val}"'
     script = (
         "#!/usr/bin/env bash\n"
-        f"printf '%s\\n' \"$0 $*\" >> \"{cli_log}\"\n"
+        'if [[ -n "${QA_CLI_LOG:-}" ]]; then printf \'%s\\n\' "$0 $*" >> "$QA_CLI_LOG"; fi\n'
         "cmd=\"${1:-}\"\n"
         "if [[ \"$cmd\" == \"current\" ]]; then\n"
         f"  printf '{{\"version\":\"%s\"}}\\n' '{cur_ver}'\n"
@@ -269,7 +212,7 @@ def make_rust_tar(tag, cur_ver, nxt_ver, bump_val):
 def make_legacy_tgz(latest_out, next_stable_out, next_unstable_out):
     script = (
         "#!/usr/bin/env bash\n"
-        f"printf '%s\\n' \"LEGACY $*\" >> \"{cli_log}\"\n"
+        'if [[ -n "${QA_CLI_LOG:-}" ]]; then printf \'%s\\n\' "LEGACY $*" >> "$QA_CLI_LOG"; fi\n'
         "cmd=\"${1:-}\"\n"
         "if [[ \"$cmd\" == \"latest\" ]]; then\n"
         f"  printf '%s' '{latest_out}'\n"
@@ -367,40 +310,39 @@ with open(port_file, "w", encoding="utf-8") as fh:
 server.serve_forever()
 PY
 
-python3 "$TMP_DIR/mock_github.py" "$MOCK_PORT_FILE" "$CLI_LOG" &
+python3 "$TMP_DIR/mock_github.py" "$MOCK_PORT_FILE" &
 MOCK_PID=$!
-for _ in $(seq 1 50); do
-  [[ -s "$MOCK_PORT_FILE" ]] && break
-  sleep 0.1
-done
-MOCK_PORT="$(cat "$MOCK_PORT_FILE")"
+MOCK_PORT="$(qa_wait_for_port_file "$MOCK_PORT_FILE")"
 MOCK_URL="http://127.0.0.1:${MOCK_PORT}"
 
-init_git_repo "$CONSUMER_DIR"
-write_consumer_files "$CONSUMER_DIR"
-printf '.gradle/\n.git-semver/\nbuild/\ntools/\n' >"$CONSUMER_DIR/.gitignore"
-echo "hello" >"$CONSUMER_DIR/README.md"
-git -C "$CONSUMER_DIR" add .gitignore settings.gradle build.gradle README.md
-git -C "$CONSUMER_DIR" commit -q -m "chore: initial commit"
-git -C "$CONSUMER_DIR" tag v1.2.3
+# Build clean consumer git repo template once
+BASE_CONSUMER="$TMP_DIR/base-consumer"
+mkdir -p "$BASE_CONSUMER/tools"
+qa_init_git_repo "$BASE_CONSUMER"
+write_consumer_files "$BASE_CONSUMER"
+printf '.gradle/\n.git-semver/\nbuild/\ntools/\n' >"$BASE_CONSUMER/.gitignore"
+echo "hello" >"$BASE_CONSUMER/README.md"
+git -C "$BASE_CONSUMER" add .gitignore settings.gradle build.gradle README.md
+git -C "$BASE_CONSUMER" commit -q -m "chore: initial commit"
+git -C "$BASE_CONSUMER" tag v1.2.3
 
-# Helper to create configurable JSON stub binary
-MOCK_BIN="$CONSUMER_DIR/tools/json-stub"
-mkdir -p "$CONSUMER_DIR/tools"
 write_json_stub() {
-  local current_json="$1"
-  local next_json="$2"
-  local tag_mode="${3:-annotated}"
-  local current_rc="${4:-0}"
-  local next_rc="${5:-0}"
-  local tag_rc="${6:-0}"
-  local tag_err="${7:-}"
-  local dry_run_flag="${8:-false}"
-  local override_tag_json="${9:-}"
-  local has_override_tag_json="${10:-0}"
-  cat >"$MOCK_BIN" <<EOF
+  local stub_path="$1"
+  local cli_log="$2"
+  local current_json="$3"
+  local next_json="$4"
+  local tag_mode="${5:-annotated}"
+  local current_rc="${6:-0}"
+  local next_rc="${7:-0}"
+  local tag_rc="${8:-0}"
+  local tag_err="${9:-}"
+  local dry_run_flag="${10:-false}"
+  local override_tag_json="${11:-}"
+  local has_override_tag_json="${12:-0}"
+  mkdir -p "$(dirname "$stub_path")"
+  cat >"$stub_path" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$CLI_LOG"
+printf '%s\n' "\$*" >> "$cli_log"
 cmd="\${1:-}"
 shift || true
 has_json=0
@@ -481,169 +423,204 @@ fi
 echo "error: unknown subcommand \$cmd" >&2
 exit 95
 EOF
-  chmod +x "$MOCK_BIN"
+  chmod +x "$stub_path"
 }
 
-echo "[acceptance] Case 0: Public DSL property & task surface preserved"
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
-out="$(run_gradle "$CONSUMER_DIR" inspectContract -PgitSemver.binary="tools/json-stub")"
-echo "$out" | grep -q '^CONTRACT_SURFACE_OK=true$' || { echo "$out"; exit 1; }
+case0_contract_surface() {
+  local work="$TMP_DIR/cases/case0"
+  local dir="$work/consumer"
+  local cli_log="$work/cli.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  write_json_stub "$dir/tools/json-stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
+  local out
+  out="$(qa_run_gradle "$dir" inspectContract -PgitSemver.binary="tools/json-stub")"
+  echo "$out" | grep -q '^CONTRACT_SURFACE_OK=true$' || { echo "$out"; exit 1; }
+}
 
-echo "[acceptance] Case 1: semver & nextSemver --json contract, extra fields, bump variants (major/minor/patch/null), and stable=false no-op"
-: >"$CLI_LOG"
-# Include leading/trailing whitespace and unknown extra fields for forward compatibility
-write_json_stub $'  {"version":"1.2.3","git_sha":"abc123"} \n' $'\n{"current":"1.2.3","next":"1.3.0","bump":"minor","extra":{"nested":true}}  '
-out="$(run_gradle "$CONSUMER_DIR" semver nextSemver -PgitSemver.binary="tools/json-stub" -PdslStable=false)"
-echo "$out" | grep -q '^SEMVER_PROP_CURRENT=1\.2\.3$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_CURRENT=1\.2\.3$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_NEXT=1\.3\.0$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_BUMP=minor$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=true$' || { echo "$out"; exit 1; }
-grep -q "^current --repo $CONSUMER_DIR --json$" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-grep -q "^next --repo $CONSUMER_DIR --json$" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
+case1a_semver_next_bumps() {
+  local work="$TMP_DIR/cases/case1a"
+  local dir="$work/consumer"
+  local cli_log="$work/cli.log"
+  local stub="$dir/tools/json-stub"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
 
-# Verify bump=major and bump=patch
-for bump_val in major patch; do
-  write_json_stub '{"version":"1.2.3"}' "{\"current\":\"1.2.3\",\"next\":\"2.0.0\",\"bump\":\"$bump_val\"}"
-  out="$(run_gradle "$CONSUMER_DIR" nextSemver -PgitSemver.binary="tools/json-stub")"
-  echo "$out" | grep -q "^NEXT_PROP_BUMP=$bump_val$" || { echo "$out"; exit 1; }
+  : >"$cli_log"
+  write_json_stub "$stub" "$cli_log" $'  {"version":"1.2.3","git_sha":"abc123"} \n' $'\n{"current":"1.2.3","next":"1.3.0","bump":"minor","extra":{"nested":true}}  '
+  local out
+  out="$(qa_run_gradle "$dir" semver nextSemver -PgitSemver.binary="tools/json-stub" -PdslStable=false)"
+  echo "$out" | grep -q '^SEMVER_PROP_CURRENT=1\.2\.3$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_CURRENT=1\.2\.3$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_NEXT=1\.3\.0$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_BUMP=minor$' || { echo "$out"; exit 1; }
   echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=true$' || { echo "$out"; exit 1; }
-done
+  grep -q "^current --repo $dir --json$" "$cli_log" || { cat "$cli_log"; exit 1; }
+  grep -q "^next --repo $dir --json$" "$cli_log" || { cat "$cli_log"; exit 1; }
 
-# Verify bump=null leaves nextSemver.bump unset (not present, not string "null")
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
-out="$(run_gradle "$CONSUMER_DIR" nextSemver -PgitSemver.binary="tools/json-stub")"
-echo "$out" | grep -q '^NEXT_PROP_CURRENT=1\.2\.3$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_NEXT=1\.2\.3$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=false$' || { echo "$out"; exit 1; }
+  local bump_val
+  for bump_val in major patch; do
+    write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' "{\"current\":\"1.2.3\",\"next\":\"2.0.0\",\"bump\":\"$bump_val\"}"
+    out="$(qa_run_gradle "$dir" nextSemver -PgitSemver.binary="tools/json-stub")"
+    echo "$out" | grep -q "^NEXT_PROP_BUMP=$bump_val$" || { echo "$out"; exit 1; }
+    echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=true$' || { echo "$out"; exit 1; }
+  done
 
-# Verify NOT_A_GIT_REPO and NO_COMMITS still return defaultVersion cleanly
-write_consumer_files "$NON_GIT_DIR"
-out="$(run_gradle "$NON_GIT_DIR" printVersion nextSemver -PgitSemver.binary="$MOCK_BIN" -PqaDefaultVersion=9.9.9 -PdslDefaultVersion=9.9.9)"
-echo "$out" | grep -q '^COMPUTED_VERSION=9\.9\.9$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_NEXT=9\.9\.9$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=false$' || { echo "$out"; exit 1; }
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
+  out="$(qa_run_gradle "$dir" nextSemver -PgitSemver.binary="tools/json-stub")"
+  echo "$out" | grep -q '^NEXT_PROP_CURRENT=1\.2\.3$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_NEXT=1\.2\.3$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=false$' || { echo "$out"; exit 1; }
+}
 
-init_git_repo "$EMPTY_GIT_DIR"
-write_consumer_files "$EMPTY_GIT_DIR"
-out="$(run_gradle "$EMPTY_GIT_DIR" printVersion nextSemver -PgitSemver.binary="$MOCK_BIN" -PdslDefaultVersion=8.8.8)"
-echo "$out" | grep -q '^COMPUTED_VERSION=8\.8\.8$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_NEXT=8\.8\.8$' || { echo "$out"; exit 1; }
+case1b_non_git_and_empty_git() {
+  local work="$TMP_DIR/cases/case1b"
+  local non_git="$work/non-git"
+  local empty_git="$work/empty-git"
+  local stub="$work/json-stub"
+  local cli_log="$work/cli.log"
+  mkdir -p "$non_git" "$empty_git"
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
 
-echo "[acceptance] Case 2: computedVersion executes next --json EXACTLY ONCE (no current call) and enforces snapshot rules"
-# Clean + bump:null + next==current -> bare next
-: >"$CLI_LOG"
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.binary="tools/json-stub")"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
-line_count="$(wc -l < "$CLI_LOG" | tr -d '[:space:]')"
-if [[ "$line_count" -ne 1 ]]; then
-  echo "[acceptance] FAIL: Expected exactly 1 subprocess call for computedVersion, got $line_count:" >&2
-  cat "$CLI_LOG" >&2
-  exit 1
-fi
-grep -q "^next --repo $CONSUMER_DIR --json$" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-if grep -q "current" "$CLI_LOG"; then
-  echo "[acceptance] FAIL: computedVersion must NOT invoke current in Rust mode:" >&2
-  cat "$CLI_LOG" >&2
-  exit 1
-fi
+  write_consumer_files "$non_git"
+  local out
+  out="$(qa_run_gradle "$non_git" printVersion nextSemver -PgitSemver.binary="$stub" -PqaDefaultVersion=9.9.9 -PdslDefaultVersion=9.9.9)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=9\.9\.9$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_NEXT=9\.9\.9$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=false$' || { echo "$out"; exit 1; }
 
-# Clean + bump:"patch" + next==current -> snapshotSuffix appended due to bump != null
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":"patch"}'
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.binary="tools/json-stub")"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3-SNAPSHOT$' || { echo "$out"; exit 1; }
+  qa_init_git_repo "$empty_git"
+  write_consumer_files "$empty_git"
+  out="$(qa_run_gradle "$empty_git" printVersion nextSemver -PgitSemver.binary="$stub" -PdslDefaultVersion=8.8.8)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=8\.8\.8$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_NEXT=8\.8\.8$' || { echo "$out"; exit 1; }
+}
 
-# Clean + bump:null + next!=current -> snapshotSuffix appended due to !next.equals(current)
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":null}'
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.binary="tools/json-stub")"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
+case2_computed_version_single_call() {
+  local work="$TMP_DIR/cases/case2"
+  local dir="$work/consumer"
+  local cli_log="$work/cli.log"
+  local stub="$dir/tools/json-stub"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
 
-# Dirty working tree + bump:null + next==current -> snapshotSuffix appended
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
-echo "dirty" >"$CONSUMER_DIR/untracked.txt"
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.binary="tools/json-stub" -PdslSnapshotSuffix=-DEV)"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3-DEV$' || { echo "$out"; exit 1; }
-rm -f "$CONSUMER_DIR/untracked.txt"
-
-echo "[acceptance] Case 3: tagSemver delegates to tag --repo --prefix --json, creates annotated tags, populates properties, and enforces guardrails"
-# Default prefix 'v' -> annotated tag v1.2.4
-: >"$CLI_LOG"
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' "annotated"
-out="$(run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/json-stub")"
-echo "$out" | grep -q 'Tagged repository with:' || { echo "$out"; exit 1; }
-echo "$out" | grep -q 'v1\.2\.4' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^TAG_PROP_CREATED=v1\.2\.4$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^TAG_PROP_VERSION=1\.2\.4$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^TAG_PROP_KIND=annotated$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^TAG_PROP_DRY_RUN=false$' || { echo "$out"; exit 1; }
-grep -q "^tag --repo $CONSUMER_DIR --prefix v --json$" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-TAG_OBJ_TYPE="$(git -C "$CONSUMER_DIR" cat-file -t refs/tags/v1.2.4)"
-if [[ "$TAG_OBJ_TYPE" != "tag" ]]; then
-  echo "[acceptance] FAIL: Expected annotated tag object type 'tag', got '$TAG_OBJ_TYPE'" >&2
-  exit 1
-fi
-
-# Custom prefix 'release-'
-: >"$CLI_LOG"
-out="$(run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=release-)"
-echo "$out" | grep -q '^TAG_PROP_CREATED=release-1\.2\.4$' || { echo "$out"; exit 1; }
-grep -q "^tag --repo $CONSUMER_DIR --prefix release- --json$" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-[[ "$(git -C "$CONSUMER_DIR" cat-file -t refs/tags/release-1.2.4)" == "tag" ]] || exit 1
-
-# Empty prefix ''
-: >"$CLI_LOG"
-out="$(run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=)"
-echo "$out" | grep -q '^TAG_PROP_CREATED=1\.2\.4$' || { echo "$out"; exit 1; }
-grep -q "^tag --repo $CONSUMER_DIR --prefix  --json$" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-[[ "$(git -C "$CONSUMER_DIR" cat-file -t refs/tags/1.2.4)" == "tag" ]] || exit 1
-
-# Dry-run + lightweight payload parsing
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' "lightweight" 0 0 0 "" "true" '{"tag":"dry-1.2.4","version":"1.2.4","dry_run":true,"kind":"lightweight"}'
-out="$(run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=dry-)"
-echo "$out" | grep -q '^TAG_PROP_CREATED=dry-1\.2\.4$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^TAG_PROP_KIND=lightweight$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^TAG_PROP_DRY_RUN=true$' || { echo "$out"; exit 1; }
-
-# Guardrail delegation on dirty working tree (must invoke tag --json and fail loudly)
-echo "dirty" >"$CONSUMER_DIR/dirty-tag.txt"
-: >"$CLI_LOG"
-write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' "annotated" 0 0 1 "error: working tree has uncommitted changes"
-if run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=dirty- >"$TMP_DIR/guard-dirty.log" 2>&1; then
-  cat "$TMP_DIR/guard-dirty.log"
-  echo "[acceptance] FAIL: tagSemver should fail when git-semver tag rejects dirty tree" >&2
-  exit 1
-fi
-grep -q 'Unable to tag repository' "$TMP_DIR/guard-dirty.log" || { cat "$TMP_DIR/guard-dirty.log"; exit 1; }
-grep -q "^tag --repo $CONSUMER_DIR --prefix dirty- --json$" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-if git -C "$CONSUMER_DIR" rev-parse -q --verify refs/tags/dirty-1.2.4 >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: Tag dirty-1.2.4 should not exist" >&2
-  exit 1
-fi
-rm -f "$CONSUMER_DIR/dirty-tag.txt"
-
-# Guardrails: no bump, duplicate tag, invalid prefix
-for guardrail_case in \
-  "no-bump|error: no releasable commits found" \
-  "dup-tag|error: tag v1.2.4 already exists" \
-  "bad-prefix|error: invalid tag prefix"; do
-  name="${guardrail_case%%|*}"
-  msg="${guardrail_case#*|}"
-  write_json_stub '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}' "annotated" 0 0 1 "$msg"
-  if run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix="guard-$name-" >"$TMP_DIR/guard-$name.log" 2>&1; then
-    cat "$TMP_DIR/guard-$name.log"
-    echo "[acceptance] FAIL: Guardrail $name should fail" >&2
+  : >"$cli_log"
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
+  local out line_count
+  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.binary="tools/json-stub")"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
+  line_count="$(wc -l < "$cli_log" | tr -d '[:space:]')"
+  if [[ "$line_count" -ne 1 ]]; then
+    echo "[acceptance] FAIL: Expected exactly 1 subprocess call for computedVersion, got $line_count:" >&2
+    cat "$cli_log" >&2
     exit 1
   fi
-  grep -q 'Unable to tag repository' "$TMP_DIR/guard-$name.log" || { cat "$TMP_DIR/guard-$name.log"; exit 1; }
-  if git -C "$CONSUMER_DIR" rev-parse -q --verify "refs/tags/guard-$name-1.2.3" >/dev/null 2>&1; then
-    echo "[acceptance] FAIL: Tag guard-$name-1.2.3 should not exist" >&2
+  grep -q "^next --repo $dir --json$" "$cli_log" || { cat "$cli_log"; exit 1; }
+  if grep -q "current" "$cli_log"; then
+    echo "[acceptance] FAIL: computedVersion must NOT invoke current in Rust mode:" >&2
+    cat "$cli_log" >&2
     exit 1
   fi
-done
 
-echo "[acceptance] Case 4: Strict JSON validation & adversarial malformed payloads (no silent plain-text fallback)"
-assert_strict_json_rejection() {
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":"patch"}'
+  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.binary="tools/json-stub")"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3-SNAPSHOT$' || { echo "$out"; exit 1; }
+
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":null}'
+  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.binary="tools/json-stub")"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
+
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}'
+  echo "dirty" >"$dir/untracked.txt"
+  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.binary="tools/json-stub" -PdslSnapshotSuffix=-DEV)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3-DEV$' || { echo "$out"; exit 1; }
+}
+
+case3a_tag_semver_happy() {
+  local work="$TMP_DIR/cases/case3a"
+  local dir="$work/consumer"
+  local cli_log="$work/cli.log"
+  local stub="$dir/tools/json-stub"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+
+  : >"$cli_log"
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' "annotated"
+  local out tag_obj_type
+  out="$(qa_run_gradle "$dir" tagSemver -PgitSemver.binary="tools/json-stub")"
+  echo "$out" | grep -q 'Tagged repository with:' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q 'v1\.2\.4' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^TAG_PROP_CREATED=v1\.2\.4$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^TAG_PROP_VERSION=1\.2\.4$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^TAG_PROP_KIND=annotated$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^TAG_PROP_DRY_RUN=false$' || { echo "$out"; exit 1; }
+  grep -q "^tag --repo $dir --prefix v --json$" "$cli_log" || { cat "$cli_log"; exit 1; }
+  tag_obj_type="$(git -C "$dir" cat-file -t refs/tags/v1.2.4)"
+  if [[ "$tag_obj_type" != "tag" ]]; then
+    echo "[acceptance] FAIL: Expected annotated tag object type 'tag', got '$tag_obj_type'" >&2
+    exit 1
+  fi
+
+  : >"$cli_log"
+  out="$(qa_run_gradle "$dir" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=release-)"
+  echo "$out" | grep -q '^TAG_PROP_CREATED=release-1\.2\.4$' || { echo "$out"; exit 1; }
+  grep -q "^tag --repo $dir --prefix release- --json$" "$cli_log" || { cat "$cli_log"; exit 1; }
+  [[ "$(git -C "$dir" cat-file -t refs/tags/release-1.2.4)" == "tag" ]] || exit 1
+
+  : >"$cli_log"
+  out="$(qa_run_gradle "$dir" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=)"
+  echo "$out" | grep -q '^TAG_PROP_CREATED=1\.2\.4$' || { echo "$out"; exit 1; }
+  grep -q "^tag --repo $dir --prefix  --json$" "$cli_log" || { cat "$cli_log"; exit 1; }
+  [[ "$(git -C "$dir" cat-file -t refs/tags/1.2.4)" == "tag" ]] || exit 1
+
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' "lightweight" 0 0 0 "" "true" '{"tag":"dry-1.2.4","version":"1.2.4","dry_run":true,"kind":"lightweight"}'
+  out="$(qa_run_gradle "$dir" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=dry-)"
+  echo "$out" | grep -q '^TAG_PROP_CREATED=dry-1\.2\.4$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^TAG_PROP_KIND=lightweight$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^TAG_PROP_DRY_RUN=true$' || { echo "$out"; exit 1; }
+}
+
+case3b_tag_semver_guardrails() {
+  local work="$TMP_DIR/cases/case3b"
+  local dir="$work/consumer"
+  local cli_log="$work/cli.log"
+  local stub="$dir/tools/json-stub"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+
+  echo "dirty" >"$dir/dirty-tag.txt"
+  : >"$cli_log"
+  write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' "annotated" 0 0 1 "error: working tree has uncommitted changes"
+  if qa_run_gradle "$dir" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix=dirty- >"$work/guard-dirty.log" 2>&1; then
+    cat "$work/guard-dirty.log"
+    echo "[acceptance] FAIL: tagSemver should fail when git-semver tag rejects dirty tree" >&2
+    exit 1
+  fi
+  grep -q 'Unable to tag repository' "$work/guard-dirty.log" || { cat "$work/guard-dirty.log"; exit 1; }
+  grep -q "^tag --repo $dir --prefix dirty- --json$" "$cli_log" || { cat "$cli_log"; exit 1; }
+  if git -C "$dir" rev-parse -q --verify refs/tags/dirty-1.2.4 >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: Tag dirty-1.2.4 should not exist" >&2
+    exit 1
+  fi
+  rm -f "$dir/dirty-tag.txt"
+
+  local guardrail_case name msg
+  for guardrail_case in \
+    "no-bump|error: no releasable commits found" \
+    "dup-tag|error: tag v1.2.4 already exists" \
+    "bad-prefix|error: invalid tag prefix"; do
+    name="${guardrail_case%%|*}"
+    msg="${guardrail_case#*|}"
+    write_json_stub "$stub" "$cli_log" '{"version":"1.2.3"}' '{"current":"1.2.3","next":"1.2.3","bump":null}' "annotated" 0 0 1 "$msg"
+    if qa_run_gradle "$dir" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix="guard-$name-" >"$work/guard-$name.log" 2>&1; then
+      cat "$work/guard-$name.log"
+      echo "[acceptance] FAIL: Guardrail $name should fail" >&2
+      exit 1
+    fi
+    grep -q 'Unable to tag repository' "$work/guard-$name.log" || { cat "$work/guard-$name.log"; exit 1; }
+    if git -C "$dir" rev-parse -q --verify "refs/tags/guard-$name-1.2.3" >/dev/null 2>&1; then
+      echo "[acceptance] FAIL: Tag guard-$name-1.2.3 should not exist" >&2
+      exit 1
+    fi
+  done
+}
+
+case4_assert_strict_json_rejection() {
   local label="$1"
   local cur_payload="$2"
   local nxt_payload="$3"
@@ -652,81 +629,75 @@ assert_strict_json_rejection() {
   local nxt_rc="${6:-0}"
   local tag_rc="${7:-0}"
 
-  write_json_stub "$cur_payload" "$nxt_payload" "annotated" "$cur_rc" "$nxt_rc" "$tag_rc" "error: simulated failure" "false" "$tag_payload" "1"
+  local work="$TMP_DIR/cases/case4-$label"
+  local dir="$work/consumer"
+  local cli_log="$work/cli.log"
+  local stub="$dir/tools/json-stub"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
 
-  # 1. semver must fail loudly
-  if run_gradle "$CONSUMER_DIR" semver -PgitSemver.binary="tools/json-stub" >"$TMP_DIR/err-cur-$label.log" 2>&1; then
-    cat "$TMP_DIR/err-cur-$label.log"
+  write_json_stub "$stub" "$cli_log" "$cur_payload" "$nxt_payload" "annotated" "$cur_rc" "$nxt_rc" "$tag_rc" "error: simulated failure" "false" "$tag_payload" "1"
+
+  if qa_run_gradle "$dir" semver -PgitSemver.binary="tools/json-stub" >"$work/err-cur.log" 2>&1; then
+    cat "$work/err-cur.log"
     echo "[acceptance] FAIL ($label): semver unexpectedly succeeded" >&2
     exit 1
   fi
-  grep -q 'Unable to run git-semver' "$TMP_DIR/err-cur-$label.log" || {
-    cat "$TMP_DIR/err-cur-$label.log"
+  grep -q 'Unable to run git-semver' "$work/err-cur.log" || {
+    cat "$work/err-cur.log"
     echo "[acceptance] FAIL ($label): semver missing 'Unable to run git-semver'" >&2
     exit 1
   }
 
-  # 2. nextSemver must fail loudly
-  if run_gradle "$CONSUMER_DIR" nextSemver -PgitSemver.binary="tools/json-stub" >"$TMP_DIR/err-nxt-$label.log" 2>&1; then
-    cat "$TMP_DIR/err-nxt-$label.log"
+  if qa_run_gradle "$dir" nextSemver -PgitSemver.binary="tools/json-stub" >"$work/err-nxt.log" 2>&1; then
+    cat "$work/err-nxt.log"
     echo "[acceptance] FAIL ($label): nextSemver unexpectedly succeeded" >&2
     exit 1
   fi
-  grep -q 'Unable to run git-semver' "$TMP_DIR/err-nxt-$label.log" || {
-    cat "$TMP_DIR/err-nxt-$label.log"
+  grep -q 'Unable to run git-semver' "$work/err-nxt.log" || {
+    cat "$work/err-nxt.log"
     echo "[acceptance] FAIL ($label): nextSemver missing 'Unable to run git-semver'" >&2
     exit 1
   }
 
-  # 3. computedVersion must return 0.0.0-LATEST-FAILED
-  out="$(run_gradle "$CONSUMER_DIR" printVersion -PgitSemver.binary="tools/json-stub")"
+  local out
+  out="$(qa_run_gradle "$dir" printVersion -PgitSemver.binary="tools/json-stub")"
   echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || {
     echo "$out"
     echo "[acceptance] FAIL ($label): computedVersion did not return 0.0.0-LATEST-FAILED" >&2
     exit 1
   }
 
-  # 4. tagSemver must fail loudly
-  if run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix="bad-$label-" >"$TMP_DIR/err-tag-$label.log" 2>&1; then
-    cat "$TMP_DIR/err-tag-$label.log"
+  if qa_run_gradle "$dir" tagSemver -PgitSemver.binary="tools/json-stub" -PdslPrefix="bad-$label-" >"$work/err-tag.log" 2>&1; then
+    cat "$work/err-tag.log"
     echo "[acceptance] FAIL ($label): tagSemver unexpectedly succeeded" >&2
     exit 1
   fi
-  grep -q 'Unable to tag repository' "$TMP_DIR/err-tag-$label.log" || {
-    cat "$TMP_DIR/err-tag-$label.log"
+  grep -q 'Unable to tag repository' "$work/err-tag.log" || {
+    cat "$work/err-tag.log"
     echo "[acceptance] FAIL ($label): tagSemver missing 'Unable to tag repository'" >&2
     exit 1
   }
 }
 
-assert_strict_json_rejection "plain-text"       "1.2.3"                        "1.2.4"                                             "v1.2.4"
-assert_strict_json_rejection "malformed-json"   "{bad-json"                    "{bad-json"                                         "{bad-json"
-assert_strict_json_rejection "empty-stdout"     ""                             ""                                                  ""
-assert_strict_json_rejection "whitespace-only"  $'   \n\t '                    $'   \n\t '                                         $'   \n\t '
-assert_strict_json_rejection "array-root"       '["1.2.3"]'                    '["1.2.4"]'                                         '["v1.2.4"]'
-assert_strict_json_rejection "string-root"      '"1.2.3"'                      '"1.2.4"'                                           '"v1.2.4"'
-assert_strict_json_rejection "missing-key"      '{"ver":"1.2.3"}'              '{"current":"1.2.3","next":"1.2.4"}'                '{"tag":"v1.2.4","version":"1.2.4","dry_run":false}'
-assert_strict_json_rejection "blank-field"      '{"version":"   "}'            '{"current":"","next":"1.2.4","bump":"patch"}'      '{"tag":"v1.2.4","version":" ","dry_run":false,"kind":"annotated"}'
-assert_strict_json_rejection "invalid-enum"     '{"version":123}'              '{"current":"1.2.3","next":"1.2.4","bump":"pre"}'   '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"signed"}'
-assert_strict_json_rejection "wrong-type"       '{"version":true}'             '{"current":"1.2.3","next":"1.2.4","bump":42}'      '{"tag":"v1.2.4","version":"1.2.4","dry_run":"false","kind":"annotated"}'
-assert_strict_json_rejection "trailing-garbage" '{"version":"1.2.3"}garbage'   '{"current":"1.2.3","next":"1.2.4","bump":null}xyz' '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"annotated"}{}'
-assert_strict_json_rejection "nonzero-exit"     '{"version":"1.2.3"}'          '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"annotated"}' 2 2 2
+case5_legacy_fallback_parity() {
+  local work="$TMP_DIR/cases/case5"
+  local dir="$work/consumer"
+  local loc_main="$work/loc-main"
+  local cli_log="$work/cli.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  : >"$cli_log"
 
-echo "[acceptance] Case 5: Legacy PSanetra/git-semver fallback parity (plain-text, 2-call fallback, lightweight tag)"
-LOC_MAIN="$TMP_DIR/loc-main"
-: >"$CLI_LOG"
-# Mock server + env var override
-out="$(GIT_SEMVER_REPOSITORY="PSanetra/git-semver" run_gradle "$CONSUMER_DIR" printVersion semver nextSemver -PgitSemver.location="$LOC_MAIN" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.1-rc\.1-SNAPSHOT$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^SEMVER_PROP_CURRENT=6\.10\.0$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_NEXT=6\.10\.1-rc\.1$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=false$' || { echo "$out"; exit 1; }
-grep -q "LEGACY latest -w $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-grep -q "LEGACY next --stable=false -w $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
+  local out
+  out="$(QA_CLI_LOG="$cli_log" GIT_SEMVER_REPOSITORY="PSanetra/git-semver" qa_run_gradle "$dir" printVersion semver nextSemver -PgitSemver.location="$loc_main" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.1-rc\.1-SNAPSHOT$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^SEMVER_PROP_CURRENT=6\.10\.0$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_NEXT=6\.10\.1-rc\.1$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^NEXT_PROP_BUMP_PRESENT=false$' || { echo "$out"; exit 1; }
+  grep -q "LEGACY latest -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
+  grep -q "LEGACY next --stable=false -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
 
-# Legacy next-failure fallback in computedVersion + lightweight tag in tagSemver
-LEGACY_LOCAL="$CONSUMER_DIR/tools/legacy-local"
-cat >"$LEGACY_LOCAL" <<'EOF'
+  local legacy_local="$dir/tools/legacy-local"
+  cat >"$legacy_local" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "latest" ]]; then
   printf '6.10.0'
@@ -736,11 +707,11 @@ elif [[ "${1:-}" == "next" ]]; then
   exit 3
 fi
 EOF
-chmod +x "$LEGACY_LOCAL"
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PdslRepo="PSanetra/git-semver" -PgitSemver.binary="tools/legacy-local")"
-echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.0$' || { echo "$out"; exit 1; }
+  chmod +x "$legacy_local"
+  out="$(qa_run_gradle "$dir" printVersion -PdslRepo="PSanetra/git-semver" -PgitSemver.binary="tools/legacy-local")"
+  echo "$out" | grep -q '^COMPUTED_VERSION=6\.10\.0$' || { echo "$out"; exit 1; }
 
-cat >"$LEGACY_LOCAL" <<'EOF'
+  cat >"$legacy_local" <<'EOF'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "latest" ]]; then
   printf '6.10.0'
@@ -748,65 +719,95 @@ elif [[ "${1:-}" == "next" ]]; then
   printf '6.10.2'
 fi
 EOF
-out="$(run_gradle "$CONSUMER_DIR" tagSemver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.binary="tools/legacy-local" -PdslPrefix=leg-)"
-echo "$out" | grep -q '^TAG_PROP_CREATED=leg-6\.10\.2$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^TAG_PROP_KIND=lightweight$' || { echo "$out"; exit 1; }
-TAG_TYPE_LEG="$(git -C "$CONSUMER_DIR" cat-file -t refs/tags/leg-6.10.2)"
-if [[ "$TAG_TYPE_LEG" != "commit" ]]; then
-  echo "[acceptance] FAIL: Expected lightweight tag object type 'commit' in legacy mode, got '$TAG_TYPE_LEG'" >&2
-  exit 1
-fi
+  out="$(qa_run_gradle "$dir" tagSemver -PgitSemver.repository="PSanetra/git-semver" -PgitSemver.binary="tools/legacy-local" -PdslPrefix=leg-)"
+  echo "$out" | grep -q '^TAG_PROP_CREATED=leg-6\.10\.2$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^TAG_PROP_KIND=lightweight$' || { echo "$out"; exit 1; }
+  local tag_type_leg
+  tag_type_leg="$(git -C "$dir" cat-file -t refs/tags/leg-6.10.2)"
+  if [[ "$tag_type_leg" != "commit" ]]; then
+    echo "[acceptance] FAIL: Expected lightweight tag object type 'commit' in legacy mode, got '$tag_type_leg'" >&2
+    exit 1
+  fi
+}
 
-echo "[acceptance] Case 6: Gradle 9.9.4 --configuration-cache reuse and invalidation under --json contract"
-init_git_repo "$CC_DIR"
-write_consumer_files "$CC_DIR"
-printf '.gradle/\n.git-semver/\nbuild/\n' >"$CC_DIR/.gitignore"
-echo "cc" >"$CC_DIR/README.md"
-git -C "$CC_DIR" add .gitignore settings.gradle build.gradle README.md
-git -C "$CC_DIR" commit -q -m "chore: initial commit"
-git -C "$CC_DIR" tag v1.0.0
+case6_configuration_cache() {
+  local work="$TMP_DIR/cases/case6"
+  local cc_dir="$work/cc-consumer"
+  local cc_guh="$work/gradle-home"
+  qa_init_slot_gradle_home "$cc_guh" "$QA_BASE_GRADLE_USER_HOME"
+  export QA_PINNED_GRADLE_USER_HOME="$cc_guh"
+  mkdir -p "$cc_dir"
+  qa_init_git_repo "$cc_dir"
+  write_consumer_files "$cc_dir"
+  printf '.gradle/\n.git-semver/\nbuild/\n' >"$cc_dir/.gitignore"
+  echo "cc" >"$cc_dir/README.md"
+  git -C "$cc_dir" add .gitignore settings.gradle build.gradle README.md
+  git -C "$cc_dir" commit -q -m "chore: initial commit"
+  git -C "$cc_dir" tag v1.0.0
 
-CC_LOC="$TMP_DIR/cc-loc"
-CC_LOC_ALT="$TMP_DIR/cc-loc-alt"
-CC_BIN_1="$TMP_DIR/cc-bin-1"
-CC_BIN_2="$TMP_DIR/cc-bin-2"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"5.0.0"}'\''; else printf '\''{"current":"5.0.0","next":"5.0.0","bump":null}'\''; fi\n' >"$CC_BIN_1"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"6.0.0"}'\''; else printf '\''{"current":"6.0.0","next":"6.1.0","bump":"minor"}'\''; fi\n' >"$CC_BIN_2"
-chmod +x "$CC_BIN_1" "$CC_BIN_2"
+  local cc_loc="$work/cc-loc"
+  local cc_loc_alt="$work/cc-loc-alt"
+  local cc_bin_1="$work/cc-bin-1"
+  local cc_bin_2="$work/cc-bin-2"
+  printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"5.0.0"}'\''; else printf '\''{"current":"5.0.0","next":"5.0.0","bump":null}'\''; fi\n' >"$cc_bin_1"
+  printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"6.0.0"}'\''; else printf '\''{"current":"6.0.0","next":"6.1.0","bump":"minor"}'\''; fi\n' >"$cc_bin_2"
+  chmod +x "$cc_bin_1" "$cc_bin_2"
 
-out1="$(run_gradle "$CC_DIR" printVersion semver nextSemver --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL")"
-echo "$out1" | grep -q '^COMPUTED_VERSION=1\.3\.0-SNAPSHOT$' || { echo "$out1"; exit 1; }
-echo "$out1" | grep -q '^SEMVER_PROP_CURRENT=1\.2\.3$' || { echo "$out1"; exit 1; }
-echo "$out1" | grep -q '^NEXT_PROP_BUMP=minor$' || { echo "$out1"; exit 1; }
-echo "$out1" | grep -q 'Configuration cache entry stored\.' || { echo "$out1"; exit 1; }
+  local out1 out2 out3 out4 out5 out6 out7
+  out1="$(qa_run_gradle "$cc_dir" printVersion semver nextSemver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  echo "$out1" | grep -q '^COMPUTED_VERSION=1\.3\.0-SNAPSHOT$' || { echo "$out1"; exit 1; }
+  echo "$out1" | grep -q '^SEMVER_PROP_CURRENT=1\.2\.3$' || { echo "$out1"; exit 1; }
+  echo "$out1" | grep -q '^NEXT_PROP_BUMP=minor$' || { echo "$out1"; exit 1; }
+  echo "$out1" | grep -q 'Configuration cache entry stored\.' || { echo "$out1"; exit 1; }
 
-out2="$(run_gradle "$CC_DIR" printVersion semver nextSemver --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL")"
-echo "$out2" | grep -q '^COMPUTED_VERSION=1\.3\.0-SNAPSHOT$' || { echo "$out2"; exit 1; }
-echo "$out2" | grep -q 'Reusing configuration cache\.' || { echo "$out2"; exit 1; }
+  out2="$(qa_run_gradle "$cc_dir" printVersion semver nextSemver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  echo "$out2" | grep -q '^COMPUTED_VERSION=1\.3\.0-SNAPSHOT$' || { echo "$out2"; exit 1; }
+  echo "$out2" | grep -q 'Reusing configuration cache\.' || { echo "$out2"; exit 1; }
 
-# Invalidate by repository change to PSanetra/git-semver
-out3="$(run_gradle "$CC_DIR" printVersion --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver")"
-echo "$out3" | grep -q '^COMPUTED_VERSION=6\.10\.1-SNAPSHOT$' || { echo "$out3"; exit 1; }
-echo "$out3" | grep -q 'Configuration cache entry stored\.' || { echo "$out3"; exit 1; }
+  out3="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository="PSanetra/git-semver")"
+  echo "$out3" | grep -q '^COMPUTED_VERSION=6\.10\.1-SNAPSHOT$' || { echo "$out3"; exit 1; }
+  echo "$out3" | grep -q 'Configuration cache entry stored\.' || { echo "$out3"; exit 1; }
 
-# Invalidate by version change
-out4="$(run_gradle "$CC_DIR" printVersion --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.version=v0.2.0)"
-echo "$out4" | grep -q '^COMPUTED_VERSION=1\.3\.0-SNAPSHOT$' || { echo "$out4"; exit 1; }
-echo "$out4" | grep -q 'Configuration cache entry stored\.' || { echo "$out4"; exit 1; }
+  out4="$(qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.version=v0.2.0)"
+  echo "$out4" | grep -q '^COMPUTED_VERSION=1\.3\.0-SNAPSHOT$' || { echo "$out4"; exit 1; }
+  echo "$out4" | grep -q 'Configuration cache entry stored\.' || { echo "$out4"; exit 1; }
 
-# Invalidate by apiBaseUrl (env var) and location
-out5="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" run_gradle "$CC_DIR" printVersion --configuration-cache -PgitSemver.location="$CC_LOC_ALT")"
-echo "$out5" | grep -q '^COMPUTED_VERSION=44\.0\.0$' || { echo "$out5"; exit 1; }
-echo "$out5" | grep -q 'Configuration cache entry stored\.' || { echo "$out5"; exit 1; }
+  out5="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" qa_run_gradle "$cc_dir" printVersion --configuration-cache -PgitSemver.location="$cc_loc_alt")"
+  echo "$out5" | grep -q '^COMPUTED_VERSION=44\.0\.0$' || { echo "$out5"; exit 1; }
+  echo "$out5" | grep -q 'Configuration cache entry stored\.' || { echo "$out5"; exit 1; }
 
-# Invalidate by binary change (DSL / -P)
-out6="$(run_gradle "$CC_DIR" printVersion nextSemver --configuration-cache -PgitSemver.binary="$CC_BIN_1")"
-echo "$out6" | grep -q '^COMPUTED_VERSION=5\.0\.0$' || { echo "$out6"; exit 1; }
-echo "$out6" | grep -q 'Configuration cache entry stored\.' || { echo "$out6"; exit 1; }
+  out6="$(qa_run_gradle "$cc_dir" printVersion nextSemver --configuration-cache -PgitSemver.binary="$cc_bin_1")"
+  echo "$out6" | grep -q '^COMPUTED_VERSION=5\.0\.0$' || { echo "$out6"; exit 1; }
+  echo "$out6" | grep -q 'Configuration cache entry stored\.' || { echo "$out6"; exit 1; }
 
-out7="$(run_gradle "$CC_DIR" printVersion nextSemver --configuration-cache -PdslBinary="$CC_BIN_2")"
-echo "$out7" | grep -q '^COMPUTED_VERSION=6\.1\.0-SNAPSHOT$' || { echo "$out7"; exit 1; }
-echo "$out7" | grep -q '^NEXT_PROP_BUMP=minor$' || { echo "$out7"; exit 1; }
-echo "$out7" | grep -q 'Configuration cache entry stored\.' || { echo "$out7"; exit 1; }
+  out7="$(qa_run_gradle "$cc_dir" printVersion nextSemver --configuration-cache -PdslBinary="$cc_bin_2")"
+  echo "$out7" | grep -q '^COMPUTED_VERSION=6\.1\.0-SNAPSHOT$' || { echo "$out7"; exit 1; }
+  echo "$out7" | grep -q '^NEXT_PROP_BUMP=minor$' || { echo "$out7"; exit 1; }
+  echo "$out7" | grep -q 'Configuration cache entry stored\.' || { echo "$out7"; exit 1; }
+}
+
+echo "[acceptance] Running wo004_semver_json_contract cases in parallel..."
+qa_batch_init "$TMP_DIR/batch-logs"
+qa_batch_submit "case0-contract-surface"      case0_contract_surface
+qa_batch_submit "case1a-semver-next-bumps"    case1a_semver_next_bumps
+qa_batch_submit "case1b-non-git-empty-git"    case1b_non_git_and_empty_git
+qa_batch_submit "case2-computed-single-call"  case2_computed_version_single_call
+qa_batch_submit "case3a-tag-semver-happy"     case3a_tag_semver_happy
+qa_batch_submit "case3b-tag-semver-guardrails" case3b_tag_semver_guardrails
+qa_batch_submit "case4-plain-text"            case4_assert_strict_json_rejection "plain-text"       "1.2.3"                        "1.2.4"                                             "v1.2.4"
+qa_batch_submit "case4-malformed-json"        case4_assert_strict_json_rejection "malformed-json"   "{bad-json"                    "{bad-json"                                         "{bad-json"
+qa_batch_submit "case4-empty-stdout"          case4_assert_strict_json_rejection "empty-stdout"     ""                             ""                                                  ""
+qa_batch_submit "case4-whitespace-only"       case4_assert_strict_json_rejection "whitespace-only"  $'   \n\t '                    $'   \n\t '                                         $'   \n\t '
+qa_batch_submit "case4-array-root"            case4_assert_strict_json_rejection "array-root"       '["1.2.3"]'                    '["1.2.4"]'                                         '["v1.2.4"]'
+qa_batch_submit "case4-string-root"           case4_assert_strict_json_rejection "string-root"      '"1.2.3"'                      '"1.2.4"'                                           '"v1.2.4"'
+qa_batch_submit "case4-missing-key"           case4_assert_strict_json_rejection "missing-key"      '{"ver":"1.2.3"}'              '{"current":"1.2.3","next":"1.2.4"}'                '{"tag":"v1.2.4","version":"1.2.4","dry_run":false}'
+qa_batch_submit "case4-blank-field"           case4_assert_strict_json_rejection "blank-field"      '{"version":"   "}'            '{"current":"","next":"1.2.4","bump":"patch"}'      '{"tag":"v1.2.4","version":" ","dry_run":false,"kind":"annotated"}'
+qa_batch_submit "case4-invalid-enum"          case4_assert_strict_json_rejection "invalid-enum"     '{"version":123}'              '{"current":"1.2.3","next":"1.2.4","bump":"pre"}'   '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"signed"}'
+qa_batch_submit "case4-wrong-type"            case4_assert_strict_json_rejection "wrong-type"       '{"version":true}'             '{"current":"1.2.3","next":"1.2.4","bump":42}'      '{"tag":"v1.2.4","version":"1.2.4","dry_run":"false","kind":"annotated"}'
+qa_batch_submit "case4-trailing-garbage"      case4_assert_strict_json_rejection "trailing-garbage" '{"version":"1.2.3"}garbage'   '{"current":"1.2.3","next":"1.2.4","bump":null}xyz' '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"annotated"}{}'
+qa_batch_submit "case4-nonzero-exit"          case4_assert_strict_json_rejection "nonzero-exit"     '{"version":"1.2.3"}'          '{"current":"1.2.3","next":"1.2.4","bump":"patch"}' '{"tag":"v1.2.4","version":"1.2.4","dry_run":false,"kind":"annotated"}' 2 2 2
+qa_batch_submit "case5-legacy-fallback"       case5_legacy_fallback_parity
+qa_batch_submit "case6-configuration-cache"   case6_configuration_cache
+qa_batch_wait
 
 echo "[acceptance] wo004_semver_json_contract passed"

@@ -1,75 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$REPO_ROOT/tests/acceptance/lib/common.sh"
+
+qa_unset_git_env
+qa_detect_platform
+
 TMP_DIR="$(mktemp -d /tmp/wo001-blackbox-XXXXXX)"
 cleanup() {
-  rm -rf "$TMP_DIR"
+  qa_cleanup_dir "$TMP_DIR"
 }
 trap cleanup EXIT
 
-export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
-export GRADLE_OPTS="${GRADLE_OPTS:--Dorg.gradle.daemon=false -Dorg.gradle.workers.max=1}"
+qa_pool_init "$TMP_DIR"
+qa_ensure_published_plugin "$REPO_ROOT" "$TMP_DIR"
+
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -XX:ActiveProcessorCount=2 -Duser.home=$HOME -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1"
 
-case "$(uname -s)" in
-  Linux*) OS_ID="linux" ;;
-  Darwin*) OS_ID="darwin" ;;
-  *) echo "[acceptance] Unsupported OS: $(uname -s)" >&2; exit 1 ;;
-esac
-
-case "$(uname -m)" in
-  x86_64|amd64) ARCH_ID="amd64" ;;
-  aarch64|arm64) ARCH_ID="arm64" ;;
-  *) echo "[acceptance] Unsupported arch: $(uname -m)" >&2; exit 1 ;;
-esac
-
-PLUGIN_REPO="$TMP_DIR/repo"
-CONSUMER_DIR="$TMP_DIR/consumer"
-NON_GIT_DIR="$TMP_DIR/non-git"
-EMPTY_GIT_DIR="$TMP_DIR/empty-git"
-mkdir -p "$PLUGIN_REPO" "$CONSUMER_DIR" "$NON_GIT_DIR" "$EMPTY_GIT_DIR"
-
-tar -C "$REPO_ROOT" \
-  --exclude='.gradle' \
-  --exclude='build' \
-  --exclude='buildSrc/.gradle' \
-  --exclude='buildSrc/build' \
-  --exclude='.git-semver' \
-  -cf - . | tar -C "$PLUGIN_REPO" -xf -
-chmod -R u+rwX "$PLUGIN_REPO"
-
-init_git_repo() {
+write_consumer_build_gradle() {
   local dir="$1"
-  git -C "$dir" init -q
-  git -C "$dir" config user.email "qa@example.com"
-  git -C "$dir" config user.name "QA Tester"
-  git -C "$dir" config core.hooksPath /dev/null
-}
-
-write_consumer_files() {
-  local dir="$1"
-  cat >"$dir/settings.gradle" <<EOF
-pluginManagement {
-    includeBuild('$PLUGIN_REPO')
-    repositories {
-        gradlePluginPortal()
-        mavenCentral()
-    }
-}
-dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
-    repositories {
-        mavenCentral()
-    }
-}
-rootProject.name = 'qa-consumer'
-EOF
-  cat >"$dir/build.gradle" <<'EOF'
+  local plugin_decl="$2"
+  cat >"$dir/build.gradle" <<EOF
 plugins {
-    id 'com.fizzpod.git-semver'
+    ${plugin_decl}
 }
 
 gitSemver {
@@ -97,17 +52,62 @@ version = gitSemver.computedVersion.get()
 
 tasks.register('printDefaults') {
     doLast {
-        println "DEFAULTS|repo=${gitSemver.repository.get()}|ver=${gitSemver.version.get()}|loc=${gitSemver.location.get()}|ttl=${gitSemver.ttl.get()}|prefix=${gitSemver.prefix.get()}|suffix=${gitSemver.snapshotSuffix.get()}|default=${gitSemver.defaultVersion.get()}|stable=${gitSemver.stable.get()}"
+        println "DEFAULTS|repo=\${gitSemver.repository.get()}|ver=\${gitSemver.version.get()}|loc=\${gitSemver.location.get()}|ttl=\${gitSemver.ttl.get()}|prefix=\${gitSemver.prefix.get()}|suffix=\${gitSemver.snapshotSuffix.get()}|default=\${gitSemver.defaultVersion.get()}|stable=\${gitSemver.stable.get()}"
     }
 }
 
 tasks.register('printVersion') {
     doLast {
-        println "PROJECT_VERSION=${project.version}"
-        println "COMPUTED_VERSION=${gitSemver.computedVersion.get()}"
+        println "PROJECT_VERSION=\${project.version}"
+        println "COMPUTED_VERSION=\${gitSemver.computedVersion.get()}"
     }
 }
 EOF
+}
+
+write_m2_consumer_files() {
+  local dir="$1"
+  cat >"$dir/settings.gradle" <<EOF
+pluginManagement {
+    repositories {
+        maven {
+            url = uri('$M2_REPO')
+        }
+        gradlePluginPortal()
+        mavenCentral()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        mavenCentral()
+    }
+}
+rootProject.name = 'qa-consumer'
+EOF
+  write_consumer_build_gradle "$dir" "id 'com.fizzpod.git-semver' version '9.9.9-qa-SNAPSHOT'"
+}
+
+write_includebuild_consumer_files() {
+  local dir="$1"
+  local include_repo="$2"
+  cat >"$dir/settings.gradle" <<EOF
+pluginManagement {
+    includeBuild('$include_repo')
+    repositories {
+        gradlePluginPortal()
+        mavenCentral()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        mavenCentral()
+    }
+}
+rootProject.name = 'qa-consumer'
+EOF
+  write_consumer_build_gradle "$dir" "id 'com.fizzpod.git-semver'"
 }
 
 write_stub_binary() {
@@ -257,151 +257,249 @@ with open(path + ".meta.json", "w", encoding="utf-8") as fh:
 PY
 }
 
-run_gradle() {
+# Build clean consumer git repo template once
+BASE_CONSUMER="$TMP_DIR/base-consumer"
+mkdir -p "$BASE_CONSUMER"
+qa_init_git_repo "$BASE_CONSUMER"
+write_m2_consumer_files "$BASE_CONSUMER"
+printf '.gradle/\n.git-semver/\nbuild/\n' >"$BASE_CONSUMER/.gitignore"
+echo "hello" >"$BASE_CONSUMER/README.md"
+git -C "$BASE_CONSUMER" add .gitignore settings.gradle build.gradle README.md
+git -C "$BASE_CONSUMER" commit -q -m "chore: initial commit"
+git -C "$BASE_CONSUMER" tag v1.2.3
+
+stub_path_for() {
   local dir="$1"
-  shift
-  (cd "$dir" && "$PLUGIN_REPO/gradlew" --offline --no-daemon --max-workers=1 "$@")
+  printf '%s/.git-semver/boxheed__git-semver/%s_%s/git-semver_v0.2.0_%s_%s\n' "$dir" "$OS_ID" "$ARCH_ID" "$OS_ID" "$ARCH_ID"
 }
 
-echo "[acceptance] Setup consumer git repo with initial commit and v1.2.3 tag"
-init_git_repo "$CONSUMER_DIR"
-write_consumer_files "$CONSUMER_DIR"
-printf '.gradle/\n.git-semver/\nbuild/\n' >"$CONSUMER_DIR/.gitignore"
-echo "hello" >"$CONSUMER_DIR/README.md"
-git -C "$CONSUMER_DIR" add .gitignore settings.gradle build.gradle README.md
-git -C "$CONSUMER_DIR" commit -q -m "chore: initial commit"
-git -C "$CONSUMER_DIR" tag v1.2.3
+case1_defaults_includebuild() {
+  local work="$TMP_DIR/cases/case1"
+  local include_repo="$work/include-repo"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_copy_repo "$REPO_ROOT" "$include_repo"
+  mkdir -p "$dir"
+  qa_init_git_repo "$dir"
+  write_includebuild_consumer_files "$dir" "$include_repo"
+  printf '.gradle/\n.git-semver/\nbuild/\n' >"$dir/.gitignore"
+  echo "hello" >"$dir/README.md"
+  git -C "$dir" add .gitignore settings.gradle build.gradle README.md
+  git -C "$dir" commit -q -m "chore: initial commit"
+  git -C "$dir" tag v1.2.3
 
-LOG_FILE="$TMP_DIR/stub-invocations.log"
-STUB_BIN="$CONSUMER_DIR/.git-semver/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}"
-
-echo "[acceptance] Case 1: Default extension properties"
-write_stub_binary "$STUB_BIN" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$LOG_FILE"
-out="$(run_gradle "$CONSUMER_DIR" printDefaults)"
-echo "$out" | grep -q 'DEFAULTS|repo=boxheed/git-semver|ver=latest|loc=.git-semver|ttl=86400000|prefix=v|suffix=-SNAPSHOT|default=0.0.0|stable=true' || {
-  echo "$out"
-  echo "[acceptance] FAIL: Unexpected plugin extension defaults" >&2
-  exit 1
+  local stub_bin
+  stub_bin="$(stub_path_for "$dir")"
+  write_stub_binary "$stub_bin" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$log_file"
+  local out
+  out="$(qa_run_gradle_base "$dir" printDefaults)"
+  echo "$out" | grep -q 'DEFAULTS|repo=boxheed/git-semver|ver=latest|loc=.git-semver|ttl=86400000|prefix=v|suffix=-SNAPSHOT|default=0.0.0|stable=true' || {
+    echo "$out"
+    echo "[acceptance] FAIL: Unexpected plugin extension defaults" >&2
+    exit 1
+  }
 }
 
-echo "[acceptance] Case 2: Clean tagged state (next == current) yields clean version and clean gitStatus"
-out="$(run_gradle "$CONSUMER_DIR" printVersion gitStatus)"
-echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q 'No Changes' || { echo "$out"; exit 1; }
-
-echo "[acceptance] Case 3: Ahead state (next != current), JSON stdout whitespace tolerance, Rust --json CLI, and legacy PSanetra stable=false parity"
-: >"$LOG_FILE"
-write_stub_binary "$STUB_BIN" $'  1.2.3 \n' "1.2.4" "1.2.4-rc.1" 0 0 "$LOG_FILE"
-out="$(run_gradle "$CONSUMER_DIR" printVersion semver nextSemver)"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
-grep -q "current --repo $CONSUMER_DIR --json" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
-grep -q "next --repo $CONSUMER_DIR --json" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
-
-# stable=false is accepted as a no-op for boxheed/git-semver
-: >"$LOG_FILE"
-out="$(run_gradle "$CONSUMER_DIR" nextSemver -PqaStable=false)"
-echo "$out" | grep -q '1\.2\.4' || { echo "$out"; exit 1; }
-grep -q "next --repo $CONSUMER_DIR --json" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
-
-# Explicit PSanetra/git-semver retains legacy CLI flags
-LEGACY_STUB="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
-write_stub_binary "$LEGACY_STUB" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
-out="$(run_gradle "$CONSUMER_DIR" nextSemver -PqaRepo=PSanetra/git-semver -PqaStable=false)"
-echo "$out" | grep -q '1\.2\.4-rc\.1' || { echo "$out"; exit 1; }
-grep -q "next --stable=false -w $CONSUMER_DIR" "$LOG_FILE" || { cat "$LOG_FILE"; exit 1; }
-rm -f "$LEGACY_STUB" "${LEGACY_STUB}.meta.json"
-
-echo "[acceptance] Case 4: Dirty working tree forces snapshotSuffix (including custom suffix) and rejects tagSemver (adversarial)"
-write_stub_binary "$STUB_BIN" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$LOG_FILE"
-echo "dirty" >"$CONSUMER_DIR/dirty.txt"
-out="$(run_gradle "$CONSUMER_DIR" printVersion gitStatus -PqaSnapshotSuffix=-DEV)"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3-DEV$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q 'dirty.txt' || { echo "$out"; exit 1; }
-
-if run_gradle "$CONSUMER_DIR" tagSemver >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: tagSemver succeeded on dirty working tree" >&2
-  exit 1
-fi
-if git -C "$CONSUMER_DIR" rev-parse -q --verify refs/tags/v1.2.4 >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: tagSemver created tag despite dirty working tree" >&2
-  exit 1
-fi
-rm -f "$CONSUMER_DIR/dirty.txt"
-
-echo "[acceptance] Case 5: Clean tagSemver creates tag with configured prefix and fails if tag already exists (adversarial)"
-write_stub_binary "$STUB_BIN" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 0 "$LOG_FILE"
-run_gradle "$CONSUMER_DIR" tagSemver -PqaPrefix=rel- >/dev/null
-git -C "$CONSUMER_DIR" rev-parse -q --verify refs/tags/rel-1.2.4 >/dev/null || {
-  echo "[acceptance] FAIL: Expected tag rel-1.2.4 to be created" >&2
-  exit 1
+case2_clean_tagged() {
+  local work="$TMP_DIR/cases/case2"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local stub_bin
+  stub_bin="$(stub_path_for "$dir")"
+  write_stub_binary "$stub_bin" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$log_file"
+  local out
+  out="$(qa_run_gradle "$dir" printVersion gitStatus)"
+  echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q 'No Changes' || { echo "$out"; exit 1; }
 }
-if run_gradle "$CONSUMER_DIR" tagSemver -PqaPrefix=rel- >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: Duplicate tagSemver should fail when tag already exists" >&2
-  exit 1
-fi
 
-echo "[acceptance] Case 6: TTL newest-mtime selection for latest and source/pinned isolation (WO-002)"
-OLDER_BIN="$CONSUMER_DIR/.git-semver/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.1.0_${OS_ID}_${ARCH_ID}"
-write_stub_binary "$OLDER_BIN" "0.1.0" "0.1.0" "0.1.1-rc.1" 0 0 "$LOG_FILE" "boxheed/git-semver" "boxheed__git-semver" "v0.1.0"
-write_stub_binary "$STUB_BIN" "0.2.0" "0.2.0" "0.2.1-rc.1" 0 0 "$LOG_FILE" "boxheed/git-semver" "boxheed__git-semver" "v0.2.0"
-touch -d '2 hours ago' "$OLDER_BIN"
-touch -d '10 minutes ago' "$STUB_BIN"
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaVersion=v0.1.0)"
-echo "$out" | grep -q '^COMPUTED_VERSION=0\.1\.0$' || { echo "$out"; exit 1; }
-out="$(run_gradle "$CONSUMER_DIR" printVersion)"
-echo "$out" | grep -q '^COMPUTED_VERSION=0\.2\.0$' || { echo "$out"; exit 1; }
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=custom/other-repo -PqaVersion=v0.1.0)"
-echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
-rm -f "$OLDER_BIN" "${OLDER_BIN}.meta.json"
+case3_ahead_rust_and_legacy() {
+  local work="$TMP_DIR/cases/case3"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local stub_bin
+  stub_bin="$(stub_path_for "$dir")"
 
-echo "[acceptance] Case 7: Non-zero binary exit handling & error sentinel fallbacks (adversarial)"
-write_stub_binary "$STUB_BIN" "1.2.3" "1.2.4" "1.2.4-rc.1" 2 0 "$LOG_FILE"
-if run_gradle "$CONSUMER_DIR" semver >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: semver should fail when binary exits non-zero" >&2
-  exit 1
-fi
-# In Rust/default mode, computedVersion invokes only next --json, so current failing does not break computedVersion
-out="$(run_gradle "$CONSUMER_DIR" printVersion)"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
+  : >"$log_file"
+  write_stub_binary "$stub_bin" $'  1.2.3 \n' "1.2.4" "1.2.4-rc.1" 0 0 "$log_file"
+  local out
+  out="$(qa_run_gradle "$dir" printVersion semver nextSemver)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^PROJECT_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
+  grep -q "current --repo $dir --json" "$log_file" || { cat "$log_file"; exit 1; }
+  grep -q "next --repo $dir --json" "$log_file" || { cat "$log_file"; exit 1; }
 
-write_stub_binary "$STUB_BIN" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 3 "$LOG_FILE"
-if run_gradle "$CONSUMER_DIR" nextSemver >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: nextSemver should fail when binary exits non-zero" >&2
-  exit 1
-fi
-out="$(run_gradle "$CONSUMER_DIR" printVersion)"
-echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
+  : >"$log_file"
+  out="$(qa_run_gradle "$dir" nextSemver -PqaStable=false)"
+  echo "$out" | grep -q '1\.2\.4' || { echo "$out"; exit 1; }
+  grep -q "next --repo $dir --json" "$log_file" || { cat "$log_file"; exit 1; }
 
-# Legacy PSanetra/git-semver returns LATEST-FAILED when latest fails, and falls back to currentVersion when next fails
-LEGACY_STUB="$CONSUMER_DIR/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
-write_stub_binary "$LEGACY_STUB" "1.2.3" "1.2.4" "1.2.4-rc.1" 2 0 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=PSanetra/git-semver)"
-echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
+  local legacy_stub="$dir/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+  write_stub_binary "$legacy_stub" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 0 "$log_file" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
+  out="$(qa_run_gradle "$dir" nextSemver -PqaRepo=PSanetra/git-semver -PqaStable=false)"
+  echo "$out" | grep -q '1\.2\.4-rc\.1' || { echo "$out"; exit 1; }
+  grep -q "next --stable=false -w $dir" "$log_file" || { cat "$log_file"; exit 1; }
+}
 
-write_stub_binary "$LEGACY_STUB" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 3 "$LOG_FILE" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
-out="$(run_gradle "$CONSUMER_DIR" printVersion -PqaRepo=PSanetra/git-semver)"
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
-rm -f "$LEGACY_STUB" "${LEGACY_STUB}.meta.json"
+case4_dirty_tree() {
+  local work="$TMP_DIR/cases/case4"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local stub_bin
+  stub_bin="$(stub_path_for "$dir")"
 
-echo "[acceptance] Case 8: Expired TTL cache triggers download failure offline and INSTALL-FAILED sentinel (adversarial)"
-touch -d '48 hours ago' "$STUB_BIN"
-if run_gradle "$CONSUMER_DIR" installSemver >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: installSemver should fail offline when cached binary TTL is expired" >&2
-  exit 1
-fi
-out="$(run_gradle "$CONSUMER_DIR" printVersion)"
-echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
+  write_stub_binary "$stub_bin" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$log_file"
+  echo "dirty" >"$dir/dirty.txt"
+  local out
+  out="$(qa_run_gradle "$dir" printVersion gitStatus -PqaSnapshotSuffix=-DEV)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3-DEV$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q 'dirty.txt' || { echo "$out"; exit 1; }
 
-echo "[acceptance] Case 9: NOT_A_GIT_REPO and NO_COMMITS fallbacks return defaultVersion"
-write_consumer_files "$NON_GIT_DIR"
-out="$(run_gradle "$NON_GIT_DIR" printVersion -PqaDefaultVersion=9.9.9)"
-echo "$out" | grep -q '^COMPUTED_VERSION=9\.9\.9$' || { echo "$out"; exit 1; }
+  if qa_run_gradle "$dir" tagSemver >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: tagSemver succeeded on dirty working tree" >&2
+    exit 1
+  fi
+  if git -C "$dir" rev-parse -q --verify refs/tags/v1.2.4 >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: tagSemver created tag despite dirty working tree" >&2
+    exit 1
+  fi
+}
 
-init_git_repo "$EMPTY_GIT_DIR"
-write_consumer_files "$EMPTY_GIT_DIR"
-out="$(run_gradle "$EMPTY_GIT_DIR" printVersion -PqaDefaultVersion=8.8.8)"
-echo "$out" | grep -q '^COMPUTED_VERSION=8\.8\.8$' || { echo "$out"; exit 1; }
+case5_tag_and_duplicate() {
+  local work="$TMP_DIR/cases/case5"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local stub_bin
+  stub_bin="$(stub_path_for "$dir")"
+
+  write_stub_binary "$stub_bin" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 0 "$log_file"
+  qa_run_gradle "$dir" tagSemver -PqaPrefix=rel- >/dev/null
+  git -C "$dir" rev-parse -q --verify refs/tags/rel-1.2.4 >/dev/null || {
+    echo "[acceptance] FAIL: Expected tag rel-1.2.4 to be created" >&2
+    exit 1
+  }
+  if qa_run_gradle "$dir" tagSemver -PqaPrefix=rel- >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: Duplicate tagSemver should fail when tag already exists" >&2
+    exit 1
+  fi
+}
+
+case6_ttl_mtime_and_isolation() {
+  local work="$TMP_DIR/cases/case6"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local stub_bin older_bin out
+  stub_bin="$(stub_path_for "$dir")"
+  older_bin="$dir/.git-semver/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.1.0_${OS_ID}_${ARCH_ID}"
+
+  write_stub_binary "$older_bin" "0.1.0" "0.1.0" "0.1.1-rc.1" 0 0 "$log_file" "boxheed/git-semver" "boxheed__git-semver" "v0.1.0"
+  write_stub_binary "$stub_bin" "0.2.0" "0.2.0" "0.2.1-rc.1" 0 0 "$log_file" "boxheed/git-semver" "boxheed__git-semver" "v0.2.0"
+  touch -d '2 hours ago' "$older_bin"
+  touch -d '10 minutes ago' "$stub_bin"
+
+  out="$(qa_run_gradle "$dir" printVersion -PqaVersion=v0.1.0)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=0\.1\.0$' || { echo "$out"; exit 1; }
+  out="$(qa_run_gradle "$dir" printVersion)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=0\.2\.0$' || { echo "$out"; exit 1; }
+  out="$(qa_run_gradle "$dir" printVersion -PqaRepo=custom/other-repo -PqaVersion=v0.1.0)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
+}
+
+case7a_rust_nonzero_exit() {
+  local work="$TMP_DIR/cases/case7a"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local stub_bin out
+  stub_bin="$(stub_path_for "$dir")"
+
+  write_stub_binary "$stub_bin" "1.2.3" "1.2.4" "1.2.4-rc.1" 2 0 "$log_file"
+  if qa_run_gradle "$dir" semver >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: semver should fail when binary exits non-zero" >&2
+    exit 1
+  fi
+  out="$(qa_run_gradle "$dir" printVersion)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
+
+  write_stub_binary "$stub_bin" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 3 "$log_file"
+  if qa_run_gradle "$dir" nextSemver >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: nextSemver should fail when binary exits non-zero" >&2
+    exit 1
+  fi
+  out="$(qa_run_gradle "$dir" printVersion)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
+}
+
+case7b_legacy_nonzero_exit() {
+  local work="$TMP_DIR/cases/case7b"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local legacy_stub="$dir/.git-semver/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+  local out
+
+  write_stub_binary "$legacy_stub" "1.2.3" "1.2.4" "1.2.4-rc.1" 2 0 "$log_file" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
+  out="$(qa_run_gradle "$dir" printVersion -PqaRepo=PSanetra/git-semver)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-LATEST-FAILED$' || { echo "$out"; exit 1; }
+
+  write_stub_binary "$legacy_stub" "1.2.3" "1.2.4" "1.2.4-rc.1" 0 3 "$log_file" "PSanetra/git-semver" "psanetra__git-semver" "v6.10.0" "legacy"
+  out="$(qa_run_gradle "$dir" printVersion -PqaRepo=PSanetra/git-semver)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.3$' || { echo "$out"; exit 1; }
+}
+
+case8_expired_ttl() {
+  local work="$TMP_DIR/cases/case8"
+  local dir="$work/consumer"
+  local log_file="$work/stub.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  local stub_bin out
+  stub_bin="$(stub_path_for "$dir")"
+
+  write_stub_binary "$stub_bin" "1.2.3" "1.2.3" "1.2.4-rc.1" 0 0 "$log_file"
+  touch -d '48 hours ago' "$stub_bin"
+  if qa_run_gradle "$dir" installSemver >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: installSemver should fail offline when cached binary TTL is expired" >&2
+    exit 1
+  fi
+  out="$(qa_run_gradle "$dir" printVersion)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=0\.0\.0-INSTALL-FAILED$' || { echo "$out"; exit 1; }
+}
+
+case9_non_git_and_empty_git() {
+  local work="$TMP_DIR/cases/case9"
+  local non_git="$work/non-git"
+  local empty_git="$work/empty-git"
+  mkdir -p "$non_git" "$empty_git"
+  local out
+
+  write_m2_consumer_files "$non_git"
+  out="$(qa_run_gradle "$non_git" printVersion -PqaDefaultVersion=9.9.9)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=9\.9\.9$' || { echo "$out"; exit 1; }
+
+  qa_init_git_repo "$empty_git"
+  write_m2_consumer_files "$empty_git"
+  out="$(qa_run_gradle "$empty_git" printVersion -PqaDefaultVersion=8.8.8)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=8\.8\.8$' || { echo "$out"; exit 1; }
+}
+
+echo "[acceptance] Running wo001_plugin_parity_blackbox cases in parallel..."
+qa_batch_init "$TMP_DIR/batch-logs"
+qa_batch_submit "case1-defaults-includebuild" case1_defaults_includebuild
+qa_batch_submit "case2-clean-tagged"          case2_clean_tagged
+qa_batch_submit "case3-ahead-rust-legacy"     case3_ahead_rust_and_legacy
+qa_batch_submit "case4-dirty-tree"            case4_dirty_tree
+qa_batch_submit "case5-tag-and-duplicate"     case5_tag_and_duplicate
+qa_batch_submit "case6-ttl-mtime-isolation"   case6_ttl_mtime_and_isolation
+qa_batch_submit "case7a-rust-nonzero-exit"    case7a_rust_nonzero_exit
+qa_batch_submit "case7b-legacy-nonzero-exit"  case7b_legacy_nonzero_exit
+qa_batch_submit "case8-expired-ttl"           case8_expired_ttl
+qa_batch_submit "case9-non-git-empty-git"     case9_non_git_and_empty_git
+qa_batch_wait
 
 echo "[acceptance] wo001_plugin_parity_blackbox passed"

@@ -22,10 +22,10 @@
   ```bash
   ./scripts/verify.sh
   ```
-- **Black-box acceptance tests** (executed by `/factory-qa`):
+- **Black-box acceptance tests** (executed by `/factory-qa`; runs scripts and independent cases in parallel through a bounded `--no-daemon` + folder-isolated slot pool, configurable via `QA_MAX_JOBS`; new acceptance scripts should source `tests/acceptance/lib/common.sh` to reuse the shared slot pool, pre-published read-only Maven repo, `qa_clone_dir`, and `qa_batch_*` helpers):
 
   ```bash
-  for t in tests/acceptance/*.sh; do bash "$t"; done
+  ./scripts/run-acceptance.sh
   ```
 
 ## Boundaries & Conventions

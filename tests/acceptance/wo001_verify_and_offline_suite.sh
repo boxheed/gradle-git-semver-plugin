@@ -1,35 +1,50 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$REPO_ROOT/tests/acceptance/lib/common.sh"
+
+qa_unset_git_env
+
 TMP_DIR="$(mktemp -d /tmp/wo001-verify-XXXXXX)"
 cleanup() {
-  rm -rf "$TMP_DIR"
+  qa_cleanup_dir "$TMP_DIR"
 }
 trap cleanup EXIT
 
-export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
+qa_pool_init "$TMP_DIR"
+
 export GRADLE_OPTS="${GRADLE_OPTS:--Dorg.gradle.daemon=false -Dorg.gradle.workers.max=1}"
 BASE_JAVA_OPTS="${JAVA_TOOL_OPTIONS:-} -XX:ActiveProcessorCount=2 -Duser.home=$HOME"
 
-echo "[acceptance] Copying repository to isolated workspace $TMP_DIR"
-tar -C "$REPO_ROOT" \
-  --exclude='.gradle' \
-  --exclude='build' \
-  --exclude='buildSrc/.gradle' \
-  --exclude='buildSrc/build' \
-  --exclude='.git-semver' \
-  -cf - . | tar -C "$TMP_DIR" -xf -
-chmod -R u+rwX "$TMP_DIR"
+WORK_REPO="$TMP_DIR/repo"
+echo "[acceptance] Copying repository to isolated workspace $WORK_REPO"
+qa_copy_repo "$REPO_ROOT" "$WORK_REPO"
+
+run_verify_step() {
+  local log_file="$1"
+  (
+    cd "$WORK_REPO"
+    GRADLE_USER_HOME="$QA_BASE_GRADLE_USER_HOME" \
+    JAVA_TOOL_OPTIONS="$BASE_JAVA_OPTS" \
+      ./scripts/verify.sh
+  ) >"$log_file" 2>&1
+}
+
+run_offline_test_step() {
+  local log_file="$1"
+  (
+    cd "$WORK_REPO"
+    GRADLE_USER_HOME="$QA_BASE_GRADLE_USER_HOME" \
+    JAVA_TOOL_OPTIONS="$BASE_JAVA_OPTS -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1" \
+      ./gradlew test --offline --rerun-tasks --no-daemon --max-workers=1
+  ) >"$log_file" 2>&1
+}
 
 echo "[acceptance] Step 1: Running ./scripts/verify.sh end-to-end"
 VERIFY_LOG="$TMP_DIR/verify.log"
-(
-  cd "$TMP_DIR"
-  JAVA_TOOL_OPTIONS="$BASE_JAVA_OPTS" ./scripts/verify.sh
-) >"$VERIFY_LOG" 2>&1 || {
+qa_with_base_gradle_slot run_verify_step "$VERIFY_LOG" || {
   cat "$VERIFY_LOG"
   echo "[acceptance] FAIL: ./scripts/verify.sh exited non-zero" >&2
   exit 1
@@ -42,7 +57,7 @@ grep -q '\[verify\] All checks passed' "$VERIFY_LOG" || {
 }
 
 echo "[acceptance] Step 2: Verifying required test suites ran without failures or skipped tests"
-TEST_RESULTS_DIR="$TMP_DIR/build/test-results/test"
+TEST_RESULTS_DIR="$WORK_REPO/build/test-results/test"
 REQUIRED_SPECS=(
   "com.fizzpod.gradle.plugins.gitsemver.GitHubClientSpec"
   "com.fizzpod.gradle.plugins.gitsemver.GitSemverInstallationSpec"
@@ -78,11 +93,7 @@ done
 
 echo "[acceptance] Step 3: Re-running test suite with Gradle --offline and external HTTP/HTTPS blackholed"
 OFFLINE_LOG="$TMP_DIR/offline-test.log"
-(
-  cd "$TMP_DIR"
-  JAVA_TOOL_OPTIONS="$BASE_JAVA_OPTS -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1" \
-    ./gradlew test --offline --rerun-tasks --no-daemon --max-workers=1
-) >"$OFFLINE_LOG" 2>&1 || {
+qa_with_base_gradle_slot run_offline_test_step "$OFFLINE_LOG" || {
   cat "$OFFLINE_LOG"
   echo "[acceptance] FAIL: Offline/network-blackholed test run failed" >&2
   exit 1

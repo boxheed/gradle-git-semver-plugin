@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$REPO_ROOT/tests/acceptance/lib/common.sh"
+
+qa_unset_git_env
+qa_detect_platform
+
 TMP_DIR="$(mktemp -d /tmp/wo003-blackbox-XXXXXX)"
 MOCK_PID=""
 cleanup() {
@@ -11,44 +15,18 @@ cleanup() {
     kill "$MOCK_PID" >/dev/null 2>&1 || true
     wait "$MOCK_PID" >/dev/null 2>&1 || true
   fi
-  rm -rf "$TMP_DIR"
+  qa_cleanup_dir "$TMP_DIR"
 }
 trap cleanup EXIT
 
-export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
-export GRADLE_OPTS="${GRADLE_OPTS:--Dorg.gradle.daemon=false -Dorg.gradle.workers.max=1}"
+qa_pool_init "$TMP_DIR"
+qa_ensure_published_plugin "$REPO_ROOT" "$TMP_DIR"
+
 # Blackhole external network while allowing localhost mock GitHub API
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -XX:ActiveProcessorCount=2 -Duser.home=$HOME -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1 -Dhttp.nonProxyHosts=127.0.0.1|localhost"
 
-case "$(uname -s)" in
-  Linux*) OS_ID="linux" ;;
-  Darwin*) OS_ID="darwin" ;;
-  *) echo "[acceptance] Unsupported OS: $(uname -s)" >&2; exit 1 ;;
-esac
-
-case "$(uname -m)" in
-  x86_64|amd64) ARCH_ID="amd64" ;;
-  aarch64|arm64) ARCH_ID="arm64" ;;
-  *) echo "[acceptance] Unsupported arch: $(uname -m)" >&2; exit 1 ;;
-esac
-
-PLUGIN_REPO="$TMP_DIR/repo"
-M2_REPO="$TMP_DIR/m2"
-CONSUMER_DIR="$TMP_DIR/consumer"
-CC_DIR="$TMP_DIR/cc-consumer"
 MOCK_LOG="$TMP_DIR/mock-requests.log"
 MOCK_PORT_FILE="$TMP_DIR/mock-port"
-CLI_LOG="$TMP_DIR/cli-invocations.log"
-mkdir -p "$PLUGIN_REPO" "$M2_REPO" "$CONSUMER_DIR" "$CC_DIR"
-
-tar -C "$REPO_ROOT" \
-  --exclude='.gradle' \
-  --exclude='build' \
-  --exclude='buildSrc/.gradle' \
-  --exclude='buildSrc/build' \
-  --exclude='.git-semver' \
-  -cf - . | tar -C "$PLUGIN_REPO" -xf -
-chmod -R u+rwX "$PLUGIN_REPO"
 
 echo "[acceptance] Verifying README.md documents boxheed/git-semver and override settings"
 python3 - "$REPO_ROOT/README.md" <<'PY'
@@ -72,31 +50,6 @@ for token in [
 ]:
     assert token in readme, f"README.md missing expected documentation token: {token}"
 PY
-
-echo "[acceptance] Publishing plugin under test to temporary Maven repo $M2_REPO"
-cat >"$TMP_DIR/publish-stub.sh" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "current" ]]; then
-  printf '{"version":"9.9.9-qa"}\n'
-elif [[ "${1:-}" == "next" ]]; then
-  printf '{"current":"9.9.9-qa","next":"9.9.9-qa","bump":null}\n'
-else
-  printf '9.9.9-qa'
-fi
-EOF
-chmod +x "$TMP_DIR/publish-stub.sh"
-(
-  cd "$PLUGIN_REPO"
-  ./gradlew publishToMavenLocal -Dmaven.repo.local="$M2_REPO" -PgitSemver.binary="$TMP_DIR/publish-stub.sh" --offline --no-daemon --max-workers=1 >/dev/null
-)
-
-init_git_repo() {
-  local dir="$1"
-  git -C "$dir" init -q
-  git -C "$dir" config user.email "qa@example.com"
-  git -C "$dir" config user.name "QA Tester"
-  git -C "$dir" config core.hooksPath /dev/null
-}
 
 write_consumer_files() {
   local dir="$1"
@@ -175,12 +128,6 @@ tasks.register('printState') {
 EOF
 }
 
-run_gradle() {
-  local dir="$1"
-  shift
-  (cd "$dir" && "$PLUGIN_REPO/gradlew" --offline --no-daemon --max-workers=1 "$@")
-}
-
 echo "[acceptance] Starting local mock Rust + Legacy GitHub Releases server"
 cat >"$TMP_DIR/mock_rust_github.py" <<'PY'
 import hashlib
@@ -188,10 +135,12 @@ import io
 import json
 import sys
 import tarfile
+import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-log_path, port_file, cli_log = sys.argv[1:4]
+log_path, port_file = sys.argv[1:3]
+LOG_LOCK = threading.Lock()
 
 def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
@@ -200,7 +149,7 @@ def rust_script(current_out, next_out, tag_label):
     bump_json = "null" if current_out == next_out else '"patch"'
     return (
         "#!/usr/bin/env bash\n"
-        f"echo \"RUST_BIN[{tag_label}] $*\" >> \"{cli_log}\"\n"
+        f'if [[ -n "${{QA_CLI_LOG:-}}" ]]; then echo "RUST_BIN[{tag_label}] $*" >> "$QA_CLI_LOG"; fi\n'
         "cmd=\"${1:-}\"\n"
         "shift || true\n"
         "has_json=0\n"
@@ -252,7 +201,7 @@ def rust_script(current_out, next_out, tag_label):
 def legacy_script(latest_out, next_stable_out, next_unstable_out):
     return (
         "#!/usr/bin/env bash\n"
-        f"echo \"LEGACY_BIN $*\" >> \"{cli_log}\"\n"
+        'if [[ -n "${QA_CLI_LOG:-}" ]]; then echo "LEGACY_BIN $*" >> "$QA_CLI_LOG"; fi\n'
         "cmd=\"${1:-}\"\n"
         "if [[ \"$cmd\" == \"latest\" ]]; then\n"
         f"  printf '%s' '{latest_out}'\n"
@@ -325,7 +274,6 @@ def make_legacy_tgz(latest_out, next_stable_out, next_unstable_out):
         tf.addfile(ti, io.BytesIO(script))
     return buf.getvalue()
 
-# Standard v0.2.0 Rust release assets (both musl and gnu for linux/amd64, gnu-only for linux/arm64, darwin, windows zip)
 TAG_V020 = "v0.2.0"
 RUST_V020_TARGETS = [
     ("x86_64-unknown-linux-musl", "tar.gz", "git-semver", "1.2.3", "1.2.4", "musl"),
@@ -354,7 +302,6 @@ for target, ext, exe_name, cur_out, nxt_out, label in RUST_V020_TARGETS:
     V020_SUMS_LINES.append(f"{digest}  {fname}")
     V020_ASSETS_TEMPLATE.append((fname, dl_path, f"sha256:{digest}"))
 
-# Add sidecar files that MUST be ignored during asset selection
 for sidecar_name in [
     f"git-semver-{TAG_V020}-x86_64-unknown-linux-musl.tar.gz.sha256",
     f"git-semver-{TAG_V020}-x86_64-unknown-linux-musl.tar.gz.sig",
@@ -369,32 +316,27 @@ V020_SUMS_BYTES = ("\n".join(V020_SUMS_LINES) + "\n").encode("utf-8")
 FILES["/dl/v020/SHA256SUMS"] = V020_SUMS_BYTES
 V020_SUMS_DIGEST = f"sha256:{sha256_hex(V020_SUMS_BYTES)}"
 
-# v0.2.0-gnu-only release (to verify linux/amd64 falls back to -gnu when -musl absent)
 GNU_ONLY_NAME = "git-semver-v0.1.9-x86_64-unknown-linux-gnu.tar.gz"
 GNU_ONLY_BLOB = make_targz_nested("git-semver-v0.1.9-x86_64-unknown-linux-gnu", "git-semver", rust_script("0.1.9", "0.1.9", "gnu-fallback"))
 FILES[f"/dl/gnu-only/{GNU_ONLY_NAME}"] = GNU_ONLY_BLOB
 FILES["/dl/gnu-only/SHA256SUMS"] = f"{sha256_hex(GNU_ONLY_BLOB)}  *{GNU_ONLY_NAME}\n".encode("utf-8")
 
-# Prerelease tag v0.3.0-rc.1 (clean=1.2.3, next=1.2.3)
 RC1_NAME = "git-semver-v0.3.0-rc.1-x86_64-unknown-linux-musl.tar.gz"
 RC1_BLOB = make_targz_nested("git-semver-v0.3.0-rc.1-x86_64-unknown-linux-musl", "git-semver", rust_script("0.3.0-rc.1", "0.3.0-rc.1", "rc1"))
 FILES[f"/dl/rc1/{RC1_NAME}"] = RC1_BLOB
 FILES["/dl/rc1/SHA256SUMS"] = f"{sha256_hex(RC1_BLOB)}  ./{RC1_NAME}\n".encode("utf-8")
 
-# Custom /alt release (clean=44.0.0)
 ALT_NAME = "git-semver-v0.9.0-x86_64-unknown-linux-musl.tar.gz"
 ALT_BLOB = make_targz_nested("git-semver-v0.9.0-x86_64-unknown-linux-musl", "git-semver", rust_script("44.0.0", "44.0.0", "alt"))
 FILES[f"/dl/alt/{ALT_NAME}"] = ALT_BLOB
 FILES["/dl/alt/SHA256SUMS"] = f"{sha256_hex(ALT_BLOB)}  {ALT_NAME}\n".encode("utf-8")
 
-# Legacy PSanetra/git-semver releases (no SHA256SUMS, asset.digest present)
 for os_n in ["linux", "darwin"]:
     for arch_n in ["amd64", "arm64"]:
         leg_name = f"git-semver_v6.10.0_{os_n}_{arch_n}.tgz"
         leg_blob = make_legacy_tgz("6.10.0", "6.10.1", "6.10.1-rc.1")
         FILES[f"/dl/legacy/{leg_name}"] = leg_blob
 
-# Adversarial / failure test archives (mapped by tag on boxheed/git-semver AND custom repos)
 def reg_bad(tag, fname, blob, sums_bytes, sums_digest=None, asset_digest=None, include_sums=True):
     FILES[f"/dl/bad/{tag}/{fname}"] = blob
     if include_sums:
@@ -413,47 +355,34 @@ GOOD_TAR = make_targz_nested("git-semver-v9.0.0-x86_64-unknown-linux-musl", "git
 GOOD_TAR_SHA = sha256_hex(GOOD_TAR)
 
 BAD_CASES = {}
-# (a) Missing SHA256SUMS on boxheed/git-semver
 BAD_CASES["v-missing-sums"] = reg_bad("v-missing-sums", "git-semver-v-missing-sums-x86_64-unknown-linux-musl.tar.gz", GOOD_TAR, b"", include_sums=False)
-# (b) Malformed line in SHA256SUMS
 BAD_CASES["v-malformed-sums"] = reg_bad("v-malformed-sums", "git-semver-v-malformed-sums-x86_64-unknown-linux-musl.tar.gz", GOOD_TAR, b"not-a-valid-sha256-line\n")
-# (c) Missing entry for selected archive
 BAD_CASES["v-missing-entry"] = reg_bad("v-missing-entry", "git-semver-v-missing-entry-x86_64-unknown-linux-musl.tar.gz", GOOD_TAR, f"{GOOD_TAR_SHA}  some-other-file.tar.gz\n".encode("utf-8"))
-# (d) Archive SHA-256 mismatches SHA256SUMS
 BAD_CASES["v-hash-mismatch"] = reg_bad("v-hash-mismatch", "git-semver-v-hash-mismatch-x86_64-unknown-linux-musl.tar.gz", GOOD_TAR, f"{'0'*64}  git-semver-v-hash-mismatch-x86_64-unknown-linux-musl.tar.gz\n".encode("utf-8"))
-# (e1) Path traversal (..) in .tar.gz
 TRAV_TAR = make_targz_nested("git-semver-v-trav-tar-x86_64-unknown-linux-musl", "git-semver", rust_script("1.0.0", "1.0.0", "trav"), extra_entries=[("file", "../../evil.txt", b"pwned\n")])
 BAD_CASES["v-trav-tar"] = reg_bad("v-trav-tar", "git-semver-v-trav-tar-x86_64-unknown-linux-musl.tar.gz", TRAV_TAR, f"{sha256_hex(TRAV_TAR)}  git-semver-v-trav-tar-x86_64-unknown-linux-musl.tar.gz\n".encode("utf-8"))
-# (e2) Path traversal (..) in .zip (for windows/amd64)
 TRAV_ZIP = make_zip_nested("git-semver-v-trav-zip-x86_64-pc-windows-msvc", "git-semver.exe", b"exe", extra_files=[("../escape.txt", b"pwned\n")])
 BAD_CASES["v-trav-zip"] = reg_bad("v-trav-zip", "git-semver-v-trav-zip-x86_64-pc-windows-msvc.zip", TRAV_ZIP, f"{sha256_hex(TRAV_ZIP)}  git-semver-v-trav-zip-x86_64-pc-windows-msvc.zip\n".encode("utf-8"))
-# (f) Empty SHA256SUMS
 BAD_CASES["v-empty-sums"] = reg_bad("v-empty-sums", "git-semver-v-empty-sums-x86_64-unknown-linux-musl.tar.gz", GOOD_TAR, b"   \n\n")
-# (g) Conflicting duplicate entries in SHA256SUMS
 DUP_NAME = "git-semver-v-dup-sums-x86_64-unknown-linux-musl.tar.gz"
 BAD_CASES["v-dup-sums"] = reg_bad("v-dup-sums", DUP_NAME, GOOD_TAR, f"{GOOD_TAR_SHA}  {DUP_NAME}\n{'a'*64}  {DUP_NAME}\n".encode("utf-8"))
-# (h) Path traversal filename inside SHA256SUMS
 BAD_CASES["v-sums-trav"] = reg_bad("v-sums-trav", "git-semver-v-sums-trav-x86_64-unknown-linux-musl.tar.gz", GOOD_TAR, f"{GOOD_TAR_SHA}  ../git-semver-v-sums-trav-x86_64-unknown-linux-musl.tar.gz\n".encode("utf-8"))
-# (i) Symlink escaping extraction root in .tar.gz
 SYMLINK_TAR = make_targz_nested("git-semver-v-symlink-x86_64-unknown-linux-musl", "git-semver", rust_script("1.0.0", "1.0.0", "sym"), extra_entries=[("symlink", "git-semver-v-symlink-x86_64-unknown-linux-musl/escape-link", "/etc/passwd")])
 BAD_CASES["v-symlink"] = reg_bad("v-symlink", "git-semver-v-symlink-x86_64-unknown-linux-musl.tar.gz", SYMLINK_TAR, f"{sha256_hex(SYMLINK_TAR)}  git-semver-v-symlink-x86_64-unknown-linux-musl.tar.gz\n".encode("utf-8"))
-# (j) SHA256SUMS asset itself fails GitHub digest
 SUMS_BAD_DIGEST_NAME = "git-semver-v-sums-digest-x86_64-unknown-linux-musl.tar.gz"
 BAD_CASES["v-sums-digest"] = reg_bad("v-sums-digest", SUMS_BAD_DIGEST_NAME, GOOD_TAR, f"{GOOD_TAR_SHA}  {SUMS_BAD_DIGEST_NAME}\n".encode("utf-8"), sums_digest=f"sha256:{'f'*64}")
-# (k) Archive matches SHA256SUMS but mismatches GitHub asset.digest
 ASSET_BAD_DIGEST_NAME = "git-semver-v-asset-digest-x86_64-unknown-linux-musl.tar.gz"
 BAD_CASES["v-asset-digest"] = reg_bad("v-asset-digest", ASSET_BAD_DIGEST_NAME, GOOD_TAR, f"{GOOD_TAR_SHA}  {ASSET_BAD_DIGEST_NAME}\n".encode("utf-8"), asset_digest=f"sha256:{'e'*64}")
-# (l) Valid archive missing the git-semver executable
 NO_BIN_TAR = make_targz_nested("git-semver-v-no-bin-x86_64-unknown-linux-musl", "git-semver", None)
 BAD_CASES["v-no-bin"] = reg_bad("v-no-bin", "git-semver-v-no-bin-x86_64-unknown-linux-musl.tar.gz", NO_BIN_TAR, f"{sha256_hex(NO_BIN_TAR)}  git-semver-v-no-bin-x86_64-unknown-linux-musl.tar.gz\n".encode("utf-8"))
-# (m) Absolute path entry in .zip
 ABS_ZIP = make_zip_nested("git-semver-v-abs-zip-x86_64-pc-windows-msvc", "git-semver.exe", b"exe", extra_files=[("/tmp/evil.txt", b"pwned\n")])
 BAD_CASES["v-abs-zip"] = reg_bad("v-abs-zip", "git-semver-v-abs-zip-x86_64-pc-windows-msvc.zip", ABS_ZIP, f"{sha256_hex(ABS_ZIP)}  git-semver-v-abs-zip-x86_64-pc-windows-msvc.zip\n".encode("utf-8"))
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(f"{self.command} {self.path}\n")
+        with LOG_LOCK:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{self.command} {self.path}\n")
 
     def send_json(self, code, payload):
         body = json.dumps(payload).encode("utf-8")
@@ -566,45 +495,49 @@ with open(port_file, "w", encoding="utf-8") as fh:
 server.serve_forever()
 PY
 
-python3 "$TMP_DIR/mock_rust_github.py" "$MOCK_LOG" "$MOCK_PORT_FILE" "$CLI_LOG" &
+python3 "$TMP_DIR/mock_rust_github.py" "$MOCK_LOG" "$MOCK_PORT_FILE" &
 MOCK_PID=$!
-for _ in $(seq 1 50); do
-  [[ -s "$MOCK_PORT_FILE" ]] && break
-  sleep 0.1
-done
-MOCK_PORT="$(cat "$MOCK_PORT_FILE")"
+MOCK_PORT="$(qa_wait_for_port_file "$MOCK_PORT_FILE")"
 MOCK_URL="http://127.0.0.1:${MOCK_PORT}"
 echo "[acceptance] Mock server listening on $MOCK_URL"
 
-init_git_repo "$CONSUMER_DIR"
-write_consumer_files "$CONSUMER_DIR"
-printf '.gradle/\n.git-semver/\nbuild/\ntools/\n' >"$CONSUMER_DIR/.gitignore"
-echo "hello" >"$CONSUMER_DIR/README.md"
-git -C "$CONSUMER_DIR" add .gitignore settings.gradle build.gradle README.md
-git -C "$CONSUMER_DIR" commit -q -m "chore: initial commit"
-git -C "$CONSUMER_DIR" tag v1.2.3
+# Build clean consumer template once
+BASE_CONSUMER="$TMP_DIR/base-consumer"
+mkdir -p "$BASE_CONSUMER"
+qa_init_git_repo "$BASE_CONSUMER"
+write_consumer_files "$BASE_CONSUMER"
+printf '.gradle/\n.git-semver/\nbuild/\ntools/\n' >"$BASE_CONSUMER/.gitignore"
+echo "hello" >"$BASE_CONSUMER/README.md"
+git -C "$BASE_CONSUMER" add .gitignore settings.gradle build.gradle README.md
+git -C "$BASE_CONSUMER" commit -q -m "chore: initial commit"
+git -C "$BASE_CONSUMER" tag v1.2.3
 
-echo "[acceptance] Case 1: Default boxheed/git-semver resolution, musl preference, SHA256SUMS, and --json Rust CLI"
-LOC_MAIN="$TMP_DIR/loc-main"
-: >"$CLI_LOG"
-out="$(run_gradle "$CONSUMER_DIR" installSemver semver nextSemver printState -PgitSemver.location="$LOC_MAIN" -PgitSemver.apiBaseUrl="$MOCK_URL")"
-echo "$out" | grep -q '^EXT_REPO=boxheed/git-semver$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^EXT_VER=latest$' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
+case1_default_rust_cli() {
+  local work="$TMP_DIR/cases/case1"
+  local dir="$work/consumer"
+  local loc_main="$work/loc-main"
+  local cli_log="$work/cli.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  : >"$cli_log"
 
-EXPECTED_BIN="$LOC_MAIN/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}"
-EXPECTED_META="${EXPECTED_BIN}.meta.json"
-[[ -x "$EXPECTED_BIN" ]] || { echo "Missing expected Rust binary: $EXPECTED_BIN" >&2; exit 1; }
-[[ -f "$EXPECTED_META" ]] || { echo "Missing expected metadata: $EXPECTED_META" >&2; exit 1; }
+  local out
+  out="$(QA_CLI_LOG="$cli_log" qa_run_gradle "$dir" installSemver semver nextSemver printState -PgitSemver.location="$loc_main" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  echo "$out" | grep -q '^EXT_REPO=boxheed/git-semver$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^EXT_VER=latest$' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out"; exit 1; }
 
-# Verify no leftover RELEASE_NOTES.md, SHA256SUMS, or tmp files anywhere in LOC_MAIN
-if find "$LOC_MAIN" \( -name 'RELEASE_NOTES.md' -o -name 'SHA256SUMS' -o -name 'tmp_*' \) | grep -q .; then
-  echo "[acceptance] FAIL: Leftover release/temp files found in $LOC_MAIN" >&2
-  find "$LOC_MAIN" >&2
-  exit 1
-fi
+  local expected_bin="$loc_main/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}"
+  local expected_meta="${expected_bin}.meta.json"
+  [[ -x "$expected_bin" ]] || { echo "Missing expected Rust binary: $expected_bin" >&2; exit 1; }
+  [[ -f "$expected_meta" ]] || { echo "Missing expected metadata: $expected_meta" >&2; exit 1; }
 
-python3 - "$EXPECTED_BIN" "$EXPECTED_META" "$OS_ID" "$ARCH_ID" <<'PY'
+  if find "$loc_main" \( -name 'RELEASE_NOTES.md' -o -name 'SHA256SUMS' -o -name 'tmp_*' \) | grep -q .; then
+    echo "[acceptance] FAIL: Leftover release/temp files found in $loc_main" >&2
+    find "$loc_main" >&2
+    exit 1
+  fi
+
+  python3 - "$expected_bin" "$expected_meta" "$OS_ID" "$ARCH_ID" <<'PY'
 import hashlib, json, os, sys
 bin_path, meta_path, os_id, arch_id = sys.argv[1:]
 with open(bin_path, "rb") as fh:
@@ -625,81 +558,89 @@ if os_id == "linux" and arch_id == "amd64":
 assert "SHA256SUMS" in (m.get("checksumSource") or ""), m
 PY
 
-# Verify --json Rust CLI invocations (current --repo ... --json / next --repo ... --json, no -w / --stable)
-grep -q "RUST_BIN\[musl\] current --repo $CONSUMER_DIR --json" "$CLI_LOG" || grep -q "current --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-grep -q "next --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-if grep -qE '(-w|--stable=)' "$CLI_LOG"; then
-  echo "[acceptance] FAIL: Unexpected legacy flag passed in Rust mode:" >&2
-  cat "$CLI_LOG" >&2
-  exit 1
-fi
+  grep -q "RUST_BIN\[musl\] current --repo $dir --json" "$cli_log" || grep -q "current --repo $dir --json" "$cli_log" || { cat "$cli_log"; exit 1; }
+  grep -q "next --repo $dir --json" "$cli_log" || { cat "$cli_log"; exit 1; }
+  if grep -qE '(-w|--stable=)' "$cli_log"; then
+    echo "[acceptance] FAIL: Unexpected legacy flag passed in Rust mode:" >&2
+    cat "$cli_log" >&2
+    exit 1
+  fi
 
-# Verify stable = false is accepted without error and tagSemver creates tag
-: >"$CLI_LOG"
-out="$(run_gradle "$CONSUMER_DIR" nextSemver tagSemver -PgitSemver.location="$LOC_MAIN" -PdslStable=false)"
-echo "$out" | grep -q '1\.2\.4' || { echo "$out"; exit 1; }
-git -C "$CONSUMER_DIR" rev-parse -q --verify refs/tags/v1.2.4 >/dev/null || {
-  echo "[acceptance] FAIL: tagSemver did not create tag v1.2.4" >&2
-  exit 1
+  : >"$cli_log"
+  out="$(QA_CLI_LOG="$cli_log" qa_run_gradle "$dir" nextSemver tagSemver -PgitSemver.location="$loc_main" -PdslStable=false)"
+  echo "$out" | grep -q '1\.2\.4' || { echo "$out"; exit 1; }
+  git -C "$dir" rev-parse -q --verify refs/tags/v1.2.4 >/dev/null || {
+    echo "[acceptance] FAIL: tagSemver did not create tag v1.2.4" >&2
+    exit 1
+  }
+  if grep -q -- '--stable' "$cli_log"; then
+    echo "[acceptance] FAIL: --stable flag must not be passed in Rust mode" >&2
+    cat "$cli_log" >&2
+    exit 1
+  fi
 }
-if grep -q -- '--stable' "$CLI_LOG"; then
-  echo "[acceptance] FAIL: --stable flag must not be passed in Rust mode" >&2
-  cat "$CLI_LOG" >&2
-  exit 1
-fi
 
-echo "[acceptance] Case 2: Target-triple fallback (-gnu), prerelease tag (./filename SHA256SUMS), OS/Arch aliases, and Windows .zip extraction"
-LOC_TARGETS="$TMP_DIR/loc-targets"
-# Linux amd64 fallback to x86_64-unknown-linux-gnu when musl absent (*filename format in SHA256SUMS)
-run_gradle "$CONSUMER_DIR" installSemver -PgitSemver.location="$LOC_TARGETS" -PgitSemver.version=v0.1.9 -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslOs=linux -PdslArch=x86_64 >/dev/null
-[[ -x "$LOC_TARGETS/boxheed__git-semver/linux_amd64/git-semver_v0.1.9_linux_amd64" ]] || { echo "Missing gnu fallback binary" >&2; exit 1; }
+case2_target_install() {
+  local label="$1"
+  local ver="$2"
+  local dsl_os="$3"
+  local dsl_arch="$4"
+  local rel_expected="$5"
+  local require_exec="$6"
+  local work="$TMP_DIR/cases/case2-$label"
+  local dir="$work/consumer"
+  local loc="$work/loc"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
 
-# Prerelease tag v0.3.0-rc.1 passed through without v-prefixing (./filename format in SHA256SUMS)
-run_gradle "$CONSUMER_DIR" installSemver -PgitSemver.location="$LOC_TARGETS" -PgitSemver.version=v0.3.0-rc.1 -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslOs=linux -PdslArch=amd64 >/dev/null
-[[ -x "$LOC_TARGETS/boxheed__git-semver/linux_amd64/git-semver_v0.3.0-rc.1_linux_amd64" ]] || { echo "Missing prerelease binary" >&2; exit 1; }
+  qa_run_gradle "$dir" installSemver -PgitSemver.location="$loc" -PgitSemver.version="$ver" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslOs="$dsl_os" -PdslArch="$dsl_arch" >/dev/null
+  local full="$loc/$rel_expected"
+  if [[ "$require_exec" == "1" ]]; then
+    [[ -x "$full" ]] || { echo "Missing executable target binary: $full" >&2; exit 1; }
+  else
+    [[ -f "$full" ]] || { echo "Missing target binary: $full" >&2; exit 1; }
+  fi
+  [[ -f "${full}.meta.json" ]] || { echo "Missing metadata: ${full}.meta.json" >&2; exit 1; }
+  if find "$loc" \( -name 'RELEASE_NOTES.md' -o -name 'SHA256SUMS' -o -name 'tmp_*' \) | grep -q .; then
+    echo "[acceptance] FAIL: Leftover files found in $loc" >&2
+    exit 1
+  fi
+}
 
-# Aliases: macos + x86_64 -> darwin_amd64; linux + aarch64 -> linux_arm64 (gnu fallback); windows + x86_64 -> windows_amd64 (.zip + .exe)
-run_gradle "$CONSUMER_DIR" installSemver -PgitSemver.location="$LOC_TARGETS" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslOs=macos -PdslArch=x86_64 >/dev/null
-[[ -x "$LOC_TARGETS/boxheed__git-semver/darwin_amd64/git-semver_v0.2.0_darwin_amd64" ]] || { echo "Missing macos/x86_64 binary" >&2; exit 1; }
+case3_install_all_semvers() {
+  local work="$TMP_DIR/cases/case3"
+  local dir="$work/consumer"
+  local loc_all="$work/loc-all"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
 
-run_gradle "$CONSUMER_DIR" installSemver -PgitSemver.location="$LOC_TARGETS" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslOs=linux -PdslArch=aarch64 >/dev/null
-[[ -x "$LOC_TARGETS/boxheed__git-semver/linux_arm64/git-semver_v0.2.0_linux_arm64" ]] || { echo "Missing linux/aarch64 binary" >&2; exit 1; }
+  qa_run_gradle "$dir" installAllSemvers -PgitSemver.location="$loc_all" -PgitSemver.apiBaseUrl="$MOCK_URL" >/dev/null
+  local rel
+  for rel in \
+    "boxheed__git-semver/linux_amd64/git-semver_v0.2.0_linux_amd64" \
+    "boxheed__git-semver/linux_arm64/git-semver_v0.2.0_linux_arm64" \
+    "boxheed__git-semver/darwin_amd64/git-semver_v0.2.0_darwin_amd64" \
+    "boxheed__git-semver/darwin_arm64/git-semver_v0.2.0_darwin_arm64" \
+    "boxheed__git-semver/windows_amd64/git-semver_v0.2.0_windows_amd64.exe"; do
+    [[ -f "$loc_all/$rel" ]] || { echo "[acceptance] FAIL: installAllSemvers missing $rel" >&2; exit 1; }
+    [[ -f "$loc_all/${rel}.meta.json" ]] || { echo "[acceptance] FAIL: installAllSemvers missing ${rel}.meta.json" >&2; exit 1; }
+  done
+  if find "$loc_all" \( -name 'RELEASE_NOTES.md' -o -name 'SHA256SUMS' -o -name 'tmp_*' \) | grep -q .; then
+    echo "[acceptance] FAIL: installAllSemvers left temp/release files in $loc_all" >&2
+    exit 1
+  fi
+}
 
-run_gradle "$CONSUMER_DIR" installSemver -PgitSemver.location="$LOC_TARGETS" -PgitSemver.version=v0.2.0 -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslOs=windows -PdslArch=x86_64 >/dev/null
-WIN_EXE="$LOC_TARGETS/boxheed__git-semver/windows_amd64/git-semver_v0.2.0_windows_amd64.exe"
-[[ -f "$WIN_EXE" ]] || { echo "Missing Windows .exe extracted from .zip: $WIN_EXE" >&2; exit 1; }
-[[ -f "${WIN_EXE}.meta.json" ]] || { echo "Missing Windows .meta.json" >&2; exit 1; }
-if find "$LOC_TARGETS" \( -name 'RELEASE_NOTES.md' -o -name 'SHA256SUMS' -o -name 'tmp_*' \) | grep -q .; then
-  echo "[acceptance] FAIL: Leftover files found in $LOC_TARGETS" >&2
-  exit 1
-fi
-
-echo "[acceptance] Case 3: installAllSemvers installs all 5 target platforms cleanly"
-LOC_ALL="$TMP_DIR/loc-all"
-run_gradle "$CONSUMER_DIR" installAllSemvers -PgitSemver.location="$LOC_ALL" -PgitSemver.apiBaseUrl="$MOCK_URL" >/dev/null
-for rel in \
-  "boxheed__git-semver/linux_amd64/git-semver_v0.2.0_linux_amd64" \
-  "boxheed__git-semver/linux_arm64/git-semver_v0.2.0_linux_arm64" \
-  "boxheed__git-semver/darwin_amd64/git-semver_v0.2.0_darwin_amd64" \
-  "boxheed__git-semver/darwin_arm64/git-semver_v0.2.0_darwin_arm64" \
-  "boxheed__git-semver/windows_amd64/git-semver_v0.2.0_windows_amd64.exe"; do
-  [[ -f "$LOC_ALL/$rel" ]] || { echo "[acceptance] FAIL: installAllSemvers missing $rel" >&2; exit 1; }
-  [[ -f "$LOC_ALL/${rel}.meta.json" ]] || { echo "[acceptance] FAIL: installAllSemvers missing ${rel}.meta.json" >&2; exit 1; }
-done
-if find "$LOC_ALL" \( -name 'RELEASE_NOTES.md' -o -name 'SHA256SUMS' -o -name 'tmp_*' \) | grep -q .; then
-  echo "[acceptance] FAIL: installAllSemvers left temp/release files in $LOC_ALL" >&2
-  exit 1
-fi
-
-echo "[acceptance] Case 4: SHA256SUMS and archive extraction failure modes + adversarial checks"
-assert_install_fails() {
+case4_assert_install_fails() {
   local tag="$1"
   local os_override="$2"
   local arch_override="$3"
   local expected_regex="$4"
-  local bad_loc="$TMP_DIR/bad-$tag"
-  local log_f="$TMP_DIR/bad-$tag.log"
-  if run_gradle "$CONSUMER_DIR" installSemver --stacktrace \
+  local work="$TMP_DIR/cases/case4-$tag"
+  local dir="$work/consumer"
+  local bad_loc="$work/bad-loc"
+  local log_f="$work/bad.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+
+  if qa_run_gradle "$dir" installSemver --stacktrace \
       -PgitSemver.location="$bad_loc" \
       -PgitSemver.version="$tag" \
       -PgitSemver.apiBaseUrl="$MOCK_URL" \
@@ -721,48 +662,43 @@ assert_install_fails() {
   fi
 }
 
-assert_install_fails "v-missing-sums"   "linux"   "amd64" "SHA256SUMS"
-assert_install_fails "v-malformed-sums" "linux"   "amd64" "SHA256SUMS|malformed|invalid"
-assert_install_fails "v-missing-entry"  "linux"   "amd64" "SHA256SUMS|missing|entry"
-assert_install_fails "v-hash-mismatch"  "linux"   "amd64" "SHA-?256|checksum|digest|mismatch"
-assert_install_fails "v-trav-tar"       "linux"   "amd64" "traversal|escape|path|\.\."
-assert_install_fails "v-trav-zip"       "windows" "amd64" "traversal|escape|path|\.\."
-assert_install_fails "v-empty-sums"     "linux"   "amd64" "SHA256SUMS|empty|missing"
-assert_install_fails "v-dup-sums"       "linux"   "amd64" "duplicate|conflict|SHA256SUMS"
-assert_install_fails "v-sums-trav"      "linux"   "amd64" "SHA256SUMS|traversal|invalid|\.\."
-assert_install_fails "v-symlink"        "linux"   "amd64" "symlink|escape|traversal"
-assert_install_fails "v-sums-digest"    "linux"   "amd64" "digest|SHA256SUMS|mismatch|checksum"
-assert_install_fails "v-asset-digest"   "linux"   "amd64" "digest|mismatch|checksum|SHA-?256"
-assert_install_fails "v-no-bin"         "linux"   "amd64" "git-semver|executable|missing|not found"
-assert_install_fails "v-abs-zip"        "windows" "amd64" "absolute|escape|traversal|path"
+case4_invalid_platform() {
+  local label="$1"
+  local dsl_os="$2"
+  local dsl_arch="$3"
+  local work="$TMP_DIR/cases/case4-plat-$label"
+  local dir="$work/consumer"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
 
-# Adversarial invalid OS / Arch overrides
-if run_gradle "$CONSUMER_DIR" installSemver -PgitSemver.location="$TMP_DIR/bad-os" -PdslOs=solaris -PdslArch=amd64 >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: Invalid OS 'solaris' should fail" >&2
-  exit 1
-fi
-if run_gradle "$CONSUMER_DIR" installSemver -PgitSemver.location="$TMP_DIR/bad-arch" -PdslOs=linux -PdslArch=sparc64 >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: Invalid Arch 'sparc64' should fail" >&2
-  exit 1
-fi
+  if qa_run_gradle "$dir" installSemver -PgitSemver.location="$work/bad-loc" -PdslOs="$dsl_os" -PdslArch="$dsl_arch" >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: Invalid platform ($dsl_os/$dsl_arch) should fail" >&2
+    exit 1
+  fi
+}
 
-echo "[acceptance] Case 5: Cache isolation from pre-existing PSanetra & legacy flat caches + explicit PSanetra fallback"
-LOC_ISO="$TMP_DIR/loc-isolation"
-PSANETRA_CACHED="$LOC_ISO/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
-FLAT_LEGACY="$LOC_ISO/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
-mkdir -p "$(dirname "$PSANETRA_CACHED")"
-cat >"$PSANETRA_CACHED" <<EOF
+case5_isolation_and_legacy_fallback() {
+  local work="$TMP_DIR/cases/case5"
+  local dir="$work/consumer"
+  local loc_iso="$work/loc-isolation"
+  local loc_leg="$work/loc-legacy"
+  local cli_log="$work/cli.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+
+  local psanetra_cached="$loc_iso/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+  local flat_legacy="$loc_iso/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}"
+  mkdir -p "$(dirname "$psanetra_cached")"
+  cat >"$psanetra_cached" <<EOF
 #!/usr/bin/env bash
-touch "$TMP_DIR/psanetra_cached_executed"
+touch "$work/psanetra_cached_executed"
 printf '77.0.0'
 EOF
-cat >"$FLAT_LEGACY" <<EOF
+  cat >"$flat_legacy" <<EOF
 #!/usr/bin/env bash
-touch "$TMP_DIR/flat_legacy_executed"
+touch "$work/flat_legacy_executed"
 printf '88.0.0'
 EOF
-chmod +x "$PSANETRA_CACHED" "$FLAT_LEGACY"
-python3 - "$PSANETRA_CACHED" "$OS_ID" "$ARCH_ID" <<'PY'
+  chmod +x "$psanetra_cached" "$flat_legacy"
+  python3 - "$psanetra_cached" "$OS_ID" "$ARCH_ID" <<'PY'
 import hashlib, json, os, sys, time
 path, os_id, arch_id = sys.argv[1:]
 with open(path, "rb") as fh:
@@ -776,46 +712,48 @@ meta = {
 with open(path + ".meta.json", "w", encoding="utf-8") as fh:
     json.dump(meta, fh)
 PY
-touch -d '+10 minutes' "$PSANETRA_CACHED" "$FLAT_LEGACY"
+  touch -d '+10 minutes' "$psanetra_cached" "$flat_legacy"
 
-# Offline under default boxheed/git-semver MUST NOT reuse or execute PSanetra or flat legacy binaries
-if run_gradle "$CONSUMER_DIR" semver -PgitSemver.location="$LOC_ISO" >/dev/null 2>&1; then
-  echo "[acceptance] FAIL: Default boxheed/git-semver reused non-boxheed cache offline" >&2
-  exit 1
-fi
-[[ ! -e "$TMP_DIR/psanetra_cached_executed" ]] || { echo "FAIL: psanetra cached binary executed for boxheed!" >&2; exit 1; }
-[[ ! -e "$TMP_DIR/flat_legacy_executed" ]] || { echo "FAIL: flat legacy binary executed for boxheed!" >&2; exit 1; }
+  if qa_run_gradle "$dir" semver -PgitSemver.location="$loc_iso" >/dev/null 2>&1; then
+    echo "[acceptance] FAIL: Default boxheed/git-semver reused non-boxheed cache offline" >&2
+    exit 1
+  fi
+  [[ ! -e "$work/psanetra_cached_executed" ]] || { echo "FAIL: psanetra cached binary executed for boxheed!" >&2; exit 1; }
+  [[ ! -e "$work/flat_legacy_executed" ]] || { echo "FAIL: flat legacy binary executed for boxheed!" >&2; exit 1; }
 
-# Online install of boxheed/git-semver installs into boxheed__git-semver without deleting psanetra__git-semver or flat legacy
-out="$(run_gradle "$CONSUMER_DIR" installSemver semver -PgitSemver.location="$LOC_ISO" -PgitSemver.apiBaseUrl="$MOCK_URL")"
-echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
-[[ -x "$LOC_ISO/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}" ]] || { echo "Missing boxheed binary" >&2; exit 1; }
-[[ -f "$PSANETRA_CACHED" ]] || { echo "Pre-existing psanetra binary was deleted!" >&2; exit 1; }
-[[ -f "$FLAT_LEGACY" ]] || { echo "Pre-existing flat legacy binary was deleted!" >&2; exit 1; }
+  local out
+  out="$(qa_run_gradle "$dir" installSemver semver -PgitSemver.location="$loc_iso" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  echo "$out" | grep -q '1\.2\.3' || { echo "$out"; exit 1; }
+  [[ -x "$loc_iso/boxheed__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v0.2.0_${OS_ID}_${ARCH_ID}" ]] || { echo "Missing boxheed binary" >&2; exit 1; }
+  [[ -f "$psanetra_cached" ]] || { echo "Pre-existing psanetra binary was deleted!" >&2; exit 1; }
+  [[ -f "$flat_legacy" ]] || { echo "Pre-existing flat legacy binary was deleted!" >&2; exit 1; }
 
-# Explicit PSanetra/git-semver fallback via DSL, -P, and env var resolves .tgz without SHA256SUMS and invokes legacy CLI flags
-LOC_LEG="$TMP_DIR/loc-legacy"
-: >"$CLI_LOG"
-out="$(GIT_SEMVER_REPOSITORY="PSanetra/git-semver" run_gradle "$CONSUMER_DIR" semver nextSemver -PgitSemver.location="$LOC_LEG" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-echo "$out" | grep -q '6\.10\.0' || { echo "$out"; exit 1; }
-echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
-grep -q "LEGACY_BIN latest -w $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-grep -q "LEGACY_BIN next --stable=false -w $CONSUMER_DIR" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-[[ -x "$LOC_LEG/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}" ]] || { echo "Missing legacy fallback binary" >&2; exit 1; }
+  : >"$cli_log"
+  out="$(QA_CLI_LOG="$cli_log" GIT_SEMVER_REPOSITORY="PSanetra/git-semver" qa_run_gradle "$dir" semver nextSemver -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
+  echo "$out" | grep -q '6\.10\.0' || { echo "$out"; exit 1; }
+  echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
+  grep -q "LEGACY_BIN latest -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
+  grep -q "LEGACY_BIN next --stable=false -w $dir" "$cli_log" || { cat "$cli_log"; exit 1; }
+  [[ -x "$loc_leg/psanetra__git-semver/${OS_ID}_${ARCH_ID}/git-semver_v6.10.0_${OS_ID}_${ARCH_ID}" ]] || { echo "Missing legacy fallback binary" >&2; exit 1; }
 
-# Also test via -PgitSemver.repository (case-insensitive) and DSL
-: >"$CLI_LOG"
-out="$(run_gradle "$CONSUMER_DIR" nextSemver -PgitSemver.repository="psanetra/git-semver" -PgitSemver.location="$LOC_LEG" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
-out="$(run_gradle "$CONSUMER_DIR" nextSemver -PdslRepo="PSanetra/git-semver" -PgitSemver.location="$LOC_LEG" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
-echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
+  : >"$cli_log"
+  out="$(QA_CLI_LOG="$cli_log" qa_run_gradle "$dir" nextSemver -PgitSemver.repository="psanetra/git-semver" -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
+  echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
+  out="$(QA_CLI_LOG="$cli_log" qa_run_gradle "$dir" nextSemver -PdslRepo="PSanetra/git-semver" -PgitSemver.location="$loc_leg" -PgitSemver.apiBaseUrl="$MOCK_URL" -PdslStable=false)"
+  echo "$out" | grep -q '6\.10\.1-rc\.1' || { echo "$out"; exit 1; }
+}
 
-echo "[acceptance] Case 6: Local gitSemver.binary with default repository uses Rust --json CLI"
-LOCAL_RUST="$CONSUMER_DIR/tools/rust-local"
-mkdir -p "$CONSUMER_DIR/tools"
-cat >"$LOCAL_RUST" <<EOF
+case6_local_rust_binary() {
+  local work="$TMP_DIR/cases/case6"
+  local dir="$work/consumer"
+  local cli_log="$work/cli.log"
+  qa_clone_dir "$BASE_CONSUMER" "$dir"
+  mkdir -p "$dir/tools"
+
+  local local_rust="$dir/tools/rust-local"
+  cat >"$local_rust" <<EOF
 #!/usr/bin/env bash
-echo "LOCAL_RUST \$*" >> "$CLI_LOG"
+echo "LOCAL_RUST \$*" >> "$cli_log"
 for arg in "\$@"; do
   case "\$arg" in
     -w|--stable=*)
@@ -831,54 +769,91 @@ else
   exit 9
 fi
 EOF
-chmod +x "$LOCAL_RUST"
-: >"$CLI_LOG"
-out="$(run_gradle "$CONSUMER_DIR" printState semver -PgitSemver.binary="tools/rust-local" -PdslStable=false)"
-echo "$out" | grep -q '^COMPUTED_VERSION=2\.1\.0-SNAPSHOT$' || { echo "$out"; exit 1; }
-grep -q "LOCAL_RUST current --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
-grep -q "LOCAL_RUST next --repo $CONSUMER_DIR --json" "$CLI_LOG" || { cat "$CLI_LOG"; exit 1; }
+  chmod +x "$local_rust"
+  : >"$cli_log"
 
-echo "[acceptance] Case 7: Gradle 9.9.4 --configuration-cache reuse and invalidation across Rust & Legacy overrides"
-init_git_repo "$CC_DIR"
-write_consumer_files "$CC_DIR"
-printf '.gradle/\n.git-semver/\nbuild/\n' >"$CC_DIR/.gitignore"
-echo "cc" >"$CC_DIR/README.md"
-git -C "$CC_DIR" add .gitignore settings.gradle build.gradle README.md
-git -C "$CC_DIR" commit -q -m "chore: initial commit"
-git -C "$CC_DIR" tag v1.0.0
+  local out
+  out="$(qa_run_gradle "$dir" printState semver -PgitSemver.binary="tools/rust-local" -PdslStable=false)"
+  echo "$out" | grep -q '^COMPUTED_VERSION=2\.1\.0-SNAPSHOT$' || { echo "$out"; exit 1; }
+  grep -q "LOCAL_RUST current --repo $dir --json" "$cli_log" || { cat "$cli_log"; exit 1; }
+  grep -q "LOCAL_RUST next --repo $dir --json" "$cli_log" || { cat "$cli_log"; exit 1; }
+}
 
-CC_LOC="$TMP_DIR/cc-loc"
-CC_LOC_2="$TMP_DIR/cc-loc-2"
-CC_BIN="$TMP_DIR/cc-rust-bin"
-printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"5.0.0"}'\''; else printf '\''{"current":"5.0.0","next":"5.0.0","bump":null}'\''; fi\n' >"$CC_BIN"
-chmod +x "$CC_BIN"
+case7_configuration_cache() {
+  local work="$TMP_DIR/cases/case7"
+  local cc_dir="$work/cc-consumer"
+  local cc_guh="$work/gradle-home"
+  qa_init_slot_gradle_home "$cc_guh" "$QA_BASE_GRADLE_USER_HOME"
+  export QA_PINNED_GRADLE_USER_HOME="$cc_guh"
+  mkdir -p "$cc_dir"
+  qa_init_git_repo "$cc_dir"
+  write_consumer_files "$cc_dir"
+  printf '.gradle/\n.git-semver/\nbuild/\n' >"$cc_dir/.gitignore"
+  echo "cc" >"$cc_dir/README.md"
+  git -C "$cc_dir" add .gitignore settings.gradle build.gradle README.md
+  git -C "$cc_dir" commit -q -m "chore: initial commit"
+  git -C "$cc_dir" tag v1.0.0
 
-out1="$(run_gradle "$CC_DIR" printState semver --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL")"
-echo "$out1" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out1"; exit 1; }
-echo "$out1" | grep -q 'Configuration cache entry stored\.' || { echo "$out1"; exit 1; }
+  local cc_loc="$work/cc-loc"
+  local cc_loc_2="$work/cc-loc-2"
+  local cc_bin="$work/cc-rust-bin"
+  printf '#!/usr/bin/env bash\nif [[ "${1:-}" == "current" ]]; then printf '\''{"version":"5.0.0"}'\''; else printf '\''{"current":"5.0.0","next":"5.0.0","bump":null}'\''; fi\n' >"$cc_bin"
+  chmod +x "$cc_bin"
 
-out2="$(run_gradle "$CC_DIR" printState semver --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL")"
-echo "$out2" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out2"; exit 1; }
-echo "$out2" | grep -q 'Reusing configuration cache\.' || { echo "$out2"; exit 1; }
+  local out1 out2 out3 out4 out5 out6
+  out1="$(qa_run_gradle "$cc_dir" printState semver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  echo "$out1" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out1"; exit 1; }
+  echo "$out1" | grep -q 'Configuration cache entry stored\.' || { echo "$out1"; exit 1; }
 
-# Invalidate by version change
-out3="$(run_gradle "$CC_DIR" printState --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.version=v0.3.0-rc.1)"
-echo "$out3" | grep -q '^COMPUTED_VERSION=0\.3\.0-rc\.1$' || { echo "$out3"; exit 1; }
-echo "$out3" | grep -q 'Configuration cache entry stored\.' || { echo "$out3"; exit 1; }
+  out2="$(qa_run_gradle "$cc_dir" printState semver --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL")"
+  echo "$out2" | grep -q '^COMPUTED_VERSION=1\.2\.4-SNAPSHOT$' || { echo "$out2"; exit 1; }
+  echo "$out2" | grep -q 'Reusing configuration cache\.' || { echo "$out2"; exit 1; }
 
-# Invalidate by repository change (switch to PSanetra/git-semver)
-out4="$(run_gradle "$CC_DIR" printState --configuration-cache -PgitSemver.location="$CC_LOC" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository=PSanetra/git-semver)"
-echo "$out4" | grep -q '^COMPUTED_VERSION=6\.10\.1-SNAPSHOT$' || { echo "$out4"; exit 1; }
-echo "$out4" | grep -q 'Configuration cache entry stored\.' || { echo "$out4"; exit 1; }
+  out3="$(qa_run_gradle "$cc_dir" printState --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.version=v0.3.0-rc.1)"
+  echo "$out3" | grep -q '^COMPUTED_VERSION=0\.3\.0-rc\.1$' || { echo "$out3"; exit 1; }
+  echo "$out3" | grep -q 'Configuration cache entry stored\.' || { echo "$out3"; exit 1; }
 
-# Invalidate by apiBaseUrl change (via env var) + location change
-out5="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" run_gradle "$CC_DIR" printState --configuration-cache -PgitSemver.location="$CC_LOC_2")"
-echo "$out5" | grep -q '^COMPUTED_VERSION=44\.0\.0$' || { echo "$out5"; exit 1; }
-echo "$out5" | grep -q 'Configuration cache entry stored\.' || { echo "$out5"; exit 1; }
+  out4="$(qa_run_gradle "$cc_dir" printState --configuration-cache -PgitSemver.location="$cc_loc" -PgitSemver.apiBaseUrl="$MOCK_URL" -PgitSemver.repository=PSanetra/git-semver)"
+  echo "$out4" | grep -q '^COMPUTED_VERSION=6\.10\.1-SNAPSHOT$' || { echo "$out4"; exit 1; }
+  echo "$out4" | grep -q 'Configuration cache entry stored\.' || { echo "$out4"; exit 1; }
 
-# Invalidate by binary change
-out6="$(run_gradle "$CC_DIR" printState --configuration-cache -PgitSemver.binary="$CC_BIN")"
-echo "$out6" | grep -q '^COMPUTED_VERSION=5\.0\.0$' || { echo "$out6"; exit 1; }
-echo "$out6" | grep -q 'Configuration cache entry stored\.' || { echo "$out6"; exit 1; }
+  out5="$(GIT_SEMVER_API_BASE_URL="$MOCK_URL/alt" qa_run_gradle "$cc_dir" printState --configuration-cache -PgitSemver.location="$cc_loc_2")"
+  echo "$out5" | grep -q '^COMPUTED_VERSION=44\.0\.0$' || { echo "$out5"; exit 1; }
+  echo "$out5" | grep -q 'Configuration cache entry stored\.' || { echo "$out5"; exit 1; }
+
+  out6="$(qa_run_gradle "$cc_dir" printState --configuration-cache -PgitSemver.binary="$cc_bin")"
+  echo "$out6" | grep -q '^COMPUTED_VERSION=5\.0\.0$' || { echo "$out6"; exit 1; }
+  echo "$out6" | grep -q 'Configuration cache entry stored\.' || { echo "$out6"; exit 1; }
+}
+
+echo "[acceptance] Running wo003_rust_semver_blackbox cases in parallel..."
+qa_batch_init "$TMP_DIR/batch-logs"
+qa_batch_submit "case1-default-rust-cli"      case1_default_rust_cli
+qa_batch_submit "case2-gnu-fallback"          case2_target_install "gnu-fallback" "v0.1.9"     "linux"   "x86_64"  "boxheed__git-semver/linux_amd64/git-semver_v0.1.9_linux_amd64" "1"
+qa_batch_submit "case2-prerelease"            case2_target_install "prerelease"   "v0.3.0-rc.1" "linux"  "amd64"   "boxheed__git-semver/linux_amd64/git-semver_v0.3.0-rc.1_linux_amd64" "1"
+qa_batch_submit "case2-macos-x86_64"          case2_target_install "macos-x64"    "v0.2.0"     "macos"   "x86_64"  "boxheed__git-semver/darwin_amd64/git-semver_v0.2.0_darwin_amd64" "1"
+qa_batch_submit "case2-linux-aarch64"         case2_target_install "linux-arm64"  "v0.2.0"     "linux"   "aarch64" "boxheed__git-semver/linux_arm64/git-semver_v0.2.0_linux_arm64" "1"
+qa_batch_submit "case2-windows-zip"           case2_target_install "windows-zip"  "v0.2.0"     "windows" "x86_64"  "boxheed__git-semver/windows_amd64/git-semver_v0.2.0_windows_amd64.exe" "0"
+qa_batch_submit "case3-install-all-semvers"   case3_install_all_semvers
+qa_batch_submit "case4-v-missing-sums"        case4_assert_install_fails "v-missing-sums"   "linux"   "amd64" "SHA256SUMS"
+qa_batch_submit "case4-v-malformed-sums"      case4_assert_install_fails "v-malformed-sums" "linux"   "amd64" "SHA256SUMS|malformed|invalid"
+qa_batch_submit "case4-v-missing-entry"       case4_assert_install_fails "v-missing-entry"  "linux"   "amd64" "SHA256SUMS|missing|entry"
+qa_batch_submit "case4-v-hash-mismatch"       case4_assert_install_fails "v-hash-mismatch"  "linux"   "amd64" "SHA-?256|checksum|digest|mismatch"
+qa_batch_submit "case4-v-trav-tar"            case4_assert_install_fails "v-trav-tar"       "linux"   "amd64" "traversal|escape|path|\.\."
+qa_batch_submit "case4-v-trav-zip"            case4_assert_install_fails "v-trav-zip"       "windows" "amd64" "traversal|escape|path|\.\."
+qa_batch_submit "case4-v-empty-sums"          case4_assert_install_fails "v-empty-sums"     "linux"   "amd64" "SHA256SUMS|empty|missing"
+qa_batch_submit "case4-v-dup-sums"            case4_assert_install_fails "v-dup-sums"       "linux"   "amd64" "duplicate|conflict|SHA256SUMS"
+qa_batch_submit "case4-v-sums-trav"           case4_assert_install_fails "v-sums-trav"      "linux"   "amd64" "SHA256SUMS|traversal|invalid|\.\."
+qa_batch_submit "case4-v-symlink"             case4_assert_install_fails "v-symlink"        "linux"   "amd64" "symlink|escape|traversal"
+qa_batch_submit "case4-v-sums-digest"         case4_assert_install_fails "v-sums-digest"    "linux"   "amd64" "digest|SHA256SUMS|mismatch|checksum"
+qa_batch_submit "case4-v-asset-digest"        case4_assert_install_fails "v-asset-digest"   "linux"   "amd64" "digest|mismatch|checksum|SHA-?256"
+qa_batch_submit "case4-v-no-bin"              case4_assert_install_fails "v-no-bin"         "linux"   "amd64" "git-semver|executable|missing|not found"
+qa_batch_submit "case4-v-abs-zip"             case4_assert_install_fails "v-abs-zip"        "windows" "amd64" "absolute|escape|traversal|path"
+qa_batch_submit "case4-bad-os"                case4_invalid_platform "solaris" "solaris" "amd64"
+qa_batch_submit "case4-bad-arch"              case4_invalid_platform "sparc64" "linux"   "sparc64"
+qa_batch_submit "case5-isolation-and-legacy"  case5_isolation_and_legacy_fallback
+qa_batch_submit "case6-local-rust-binary"     case6_local_rust_binary
+qa_batch_submit "case7-configuration-cache"   case7_configuration_cache
+qa_batch_wait
 
 echo "[acceptance] wo003_rust_semver_blackbox passed"
