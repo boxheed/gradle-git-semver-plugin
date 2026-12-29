@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "last_updated": "2026-12-29T19:18:00Z",
+  "last_updated": "2026-12-29T23:46:05Z",
   "sources": {
     "repo:boxheed/gradle-git-semver-plugin#docs/work-orders/WO-001-legacy-binary-parity-tests.md": {
       "content_hash": "sha256:483767725fe7be46c693e8b4b7b372d78202a966c2abd89c629abb3cf0456f6e",
@@ -148,13 +148,48 @@
       ],
       "source_type": "git_commit",
       "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin#docs/work-orders/WO-005-legacy-semver-cleanup.md": {
+      "content_hash": "sha256:f731ff36eb133858d6c224096d3f8ee36cd9cefc6473d5e82e03f1e99cd2ccf6",
+      "last_ingested": "2026-12-29T23:46:05Z",
+      "pages_produced": [
+        "concepts/binary-resolution-and-caching.md",
+        "concepts/version-computation-and-tasks.md",
+        "concepts/offline-parity-testing.md",
+        "references/wo-005-legacy-semver-cleanup.md"
+      ],
+      "source_type": "document",
+      "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin#docs/adrs/ADR-004-remove-legacy-psanetra-semver-support.md": {
+      "content_hash": "sha256:07d935fdeb815ed1f015f09449ef1dffa25578faa0b6cbd3c270120d6e0337ad",
+      "last_ingested": "2026-12-29T23:46:05Z",
+      "pages_produced": [
+        "concepts/binary-resolution-and-caching.md",
+        "concepts/version-computation-and-tasks.md",
+        "references/wo-005-legacy-semver-cleanup.md"
+      ],
+      "source_type": "document",
+      "project": "gradle-git-semver-plugin"
+    },
+    "repo:boxheed/gradle-git-semver-plugin@038e8e5ec81053e6dc0cdf772465bfa082b8eccb": {
+      "content_hash": "sha256:038e8e5ec81053e6dc0cdf772465bfa082b8eccb",
+      "last_ingested": "2026-12-29T23:46:05Z",
+      "pages_produced": [
+        "concepts/binary-resolution-and-caching.md",
+        "concepts/version-computation-and-tasks.md",
+        "concepts/offline-parity-testing.md",
+        "references/wo-005-legacy-semver-cleanup.md"
+      ],
+      "source_type": "git_commit",
+      "project": "gradle-git-semver-plugin"
     }
   },
   "projects": {
     "gradle-git-semver-plugin": {
       "source_repo": "github.com/boxheed/gradle-git-semver-plugin",
-      "last_synced": "2026-12-29T19:18:00Z",
-      "last_commit_synced": "6bbcb91868d09574196854cc0e16c781a5632a7a",
+      "last_synced": "2026-12-29T23:46:05Z",
+      "last_commit_synced": "038e8e5ec81053e6dc0cdf772465bfa082b8eccb",
       "pages_in_vault": [
         "index.md",
         "concepts/binary-resolution-and-caching.md",
@@ -163,13 +198,14 @@
         "references/wo-001-legacy-binary-parity-tests.md",
         "references/wo-002-cache-source-migration.md",
         "references/wo-003-retarget-rust-semver.md",
-        "references/wo-004-semver-json-contract.md"
+        "references/wo-004-semver-json-contract.md",
+        "references/wo-005-legacy-semver-cleanup.md"
       ]
     }
   },
   "stats": {
-    "total_sources_ingested": 13,
-    "total_pages": 8,
+    "total_sources_ingested": 16,
+    "total_pages": 9,
     "total_projects": 1,
     "last_full_rebuild": null
   }
